@@ -5,11 +5,18 @@ import { ReloadOutlined } from '@ant-design/icons';
 import { api, money } from './api';
 import { SalesSourceEntries, SalesHeaderConfiguration } from './SalesConfiguration';
 import { MarketHeaderConfiguration } from './MarketHeaderConfiguration';
-import BonusImport, { RefundImportButton } from './BonusImport';
+import BonusImport from './BonusImport';
 import BonusTableView, { downloadBonus } from './BonusTableView';
+import CommissionDetail, { type DetailTab } from './CommissionDetail';
 
-type RecordRow = {
-  market_recommended?: boolean | null; rate_display?: string; calculation?: { problems: string[]; overrides: string[]; channel?: string; referral?: boolean; target?: string | null; before?: string; crossing?: boolean; inside_basis?: string; excess_basis?: string };
+export type RecordRow = {
+  market_recommended?: boolean | null; rate_display?: string; calculation?: {
+    problems: string[]; overrides: string[]; channel?: string; referral?: boolean;
+    target?: string | null; before?: string; crossing?: boolean; inside_basis?: string; excess_basis?: string;
+    threshold?: string; quarter_total?: string | null; include_ineligible?: boolean;
+    segments?: { basis: string; rate: string; amount: string }[];
+  };
+  teams?: string[]; charge_sys_id?: string; paid_at: string; is_balance: boolean; order_status:'退款'|'正常'; is_clawed:boolean|null; original_bonus:string|null; can_claw:boolean;
   row_id: number; record_key: string; order_no: string; quarter: string; owner: string; company: string;
   paid_date: string; service: string; purchase_type: string; order_amount: string; enabled: boolean | null;
   rule_note: string; rule_issue?: string; shared_bd: string; allocation_ratio: string | null; bonus_basis: string | null;
@@ -17,7 +24,19 @@ type RecordRow = {
   confirmed_rate: string | null; bonus: string | null; is_paid: boolean | null; is_refunded: boolean | null;
   note: string; source_bonus: string; version: number; confirmation: Record<string, unknown>;
 };
-type Snapshot = { rows: RecordRow[]; total: number; options: { quarters: string[]; owners: string[]; projects: string[] }; pending_services: string[]; can_edit: boolean; can_edit_note: boolean; rules: Record<string, { enabled: boolean; note: string }> };
+type Snapshot = { source_dates?: {_order_dt?:string; _refund_dt?:string}; snapshot_updated_at: string | null; last_sync: {date: string; at: string} | null; rows: RecordRow[]; total: number; options: { quarters: string[]; owners: string[]; companies: string[]; projects: string[] }; pending_services: string[]; can_edit: boolean; can_edit_note: boolean; rules: Record<string, { enabled: boolean; note: string }> };
+const updateTime = (iso: string) => new Date(iso).toLocaleString('sv-SE', { timeZone: 'Asia/Shanghai' });
+const statusChoices = [{ value: 'yes', label: '是' }, { value: 'no', label: '否' }, { value: 'pending', label: '待确认' }];
+
+function SnapshotTime({ data }: {data: Snapshot}) {
+  const sync = data.last_sync;
+  return <span className="commission-update" title="北京时间 · 销售和市场共用同一份订单快照">
+    {sync && <span>上次同步 {updateTime(sync.at)} · 订单 {data.source_dates?._order_dt || sync.date}{data.source_dates?._refund_dt && ' · 退款 ' + data.source_dates._refund_dt}</span>}
+    {data.snapshot_updated_at && (!sync || Date.parse(data.snapshot_updated_at) > Date.parse(sync.at)) &&
+      <span>快照更新 {updateTime(data.snapshot_updated_at)}</span>}
+    {!sync && !data.snapshot_updated_at && <span>暂无更新时间</span>}
+  </span>;
+}
 const flag = (value: boolean | null, pending = '待确认') => value === null ? <Tag color="warning">{pending}</Tag> : <Tag color={value ? 'success' : 'default'}>{value ? '是' : '否'}</Tag>;
 const amount = (value: string | null) => value === null ? <span className="subtext">待确认</span> : money(value);
 const optionalText = (value: string) => value || <span className="reference-empty">—</span>;
@@ -25,12 +44,15 @@ const optionalText = (value: string) => value || <span className="reference-empt
 export default function CommissionDataTable({ category }: { category: 'sales' | 'market' }) {
   const { message } = App.useApp();
   const [data, setData] = useState<Snapshot | null>(null);
-  const [query, setQuery] = useState({ page: 1, page_size: 20, search: '', quarter: '', owner: '' });
+  const nextSort = { none: 'desc', desc: 'asc', asc: 'none' } as const;
+  const sortLabels = { none: '不排列', desc: '逆序排列', asc: '顺序排列' };
+  const [query, setQuery] = useState({ payment_sort: 'none' as keyof typeof nextSort, page: 1, page_size: 20, search: '', quarter: '', owner: '', company: '', is_paid: '', is_clawed: '', is_refunded: '' });
   const [search, setSearch] = useState('');
   const [refresh, setRefresh] = useState(0);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [record, setRecord] = useState<RecordRow | null>(null);
+  const [detail, setDetail] = useState<{ row: RecordRow; tab: DetailTab } | null>(null);
   const [saving, setSaving] = useState(false);
   const [eligibilitySaving, setEligibilitySaving] = useState<string|null>(null);
   const [exporting, setExporting] = useState(false);
@@ -74,8 +96,25 @@ export default function CommissionDataTable({ category }: { category: 'sales' | 
   const columns: ColumnsType<RecordRow> = [
     { title: '订单信息', children: [
       { ...textColumn('季度', 'quarter', 100), fixed: 'start' }, { ...textColumn('BD姓名', 'owner', 110), fixed: 'start' },
-      textColumn('付款公司', 'company', 280), textColumn('付款时间', 'paid_date', 160), textColumn('所购服务', 'service', 200), textColumn('首购/续费', 'purchase_type', 105),
-      { title: '订单金额', dataIndex: 'order_amount', width: 130, align: 'right', render: value => value ? money(value) : '—' },
+      { ...textColumn('付款公司', 'company', 280),
+        render: (_, row) => <Tooltip title={<div style={{overflowWrap:'anywhere'}}>
+          <div>订单号：{row.order_no || '未记录'}</div>
+          {row.charge_sys_id && <div>收费系统ID：{row.charge_sys_id}</div>}
+          {!!row.teams?.length && row.teams.length > 1 && <div style={{maxHeight:'45vh',overflowY:'auto'}}>
+            {row.teams.map(team => <div key={team} style={{paddingBlock:3}}>{team}</div>)}
+          </div>}
+        </div>}>
+          <span style={{display:'block',overflowWrap:'anywhere'}}>{row.teams && row.teams.length > 1
+            ? <span style={{color:'#2563eb',cursor:'help',borderBottom:'1px dotted'}}>关联 {row.teams.length} 个团队</span>
+            : row.company || '—'}</span>
+        </Tooltip>
+      }, { ...textColumn('付款时间', 'paid_date', 160), title: <span>付款时间<button type="button" style={{padding:'0 2px', border:0, background:'transparent', color:query.payment_sort === 'none' ? 'inherit' : '#2563eb', cursor:'pointer',fontSize:'inherit'}} title={`当前：${sortLabels[query.payment_sort]}；点击切换为${sortLabels[nextSort[query.payment_sort]]}`} aria-label={`付款时间：${sortLabels[query.payment_sort]}，点击切换为${sortLabels[nextSort[query.payment_sort]]}`} onClick={() => setQuery(q => ({ ...q, page:1, payment_sort:nextSort[q.payment_sort] }))}>{ {none:'↕',desc:'↓',asc:'↑'}[query.payment_sort] }</button></span> }, textColumn('所购服务', 'service', 200), textColumn('首购/续费', 'purchase_type', 105),
+      { title: '订单金额', dataIndex: 'order_amount', width: 130, align: 'right', render: (value, row) =>
+        <Tooltip title="查看订单号、同号服务和退款记录"><button type="button" className="commission-link"
+          aria-label={`查看订单详情 ${row.order_no || row.row_id}`} onClick={() => setDetail({row, tab:'order'})}>
+          {value ? money(value) : '查看订单'}
+        </button></Tooltip> },
+      { title: '订单状态', width: 68, render: (_, row) => <Tag color={row.order_status === '退款' ? 'error' : 'success'}>{row.order_status}</Tag> },
       { title: '是否计发提成', width: 155, render: (_, r) => {
         const manual=typeof r.confirmation?.enabled==='boolean';
         const pending=r.rule_issue==='missing_year_plan'?'缺年度方案':r.rule_issue==='invalid_payment_year'?'付款时间异常':'待设置规则';
@@ -91,9 +130,13 @@ export default function CommissionDataTable({ category }: { category: 'sales' | 
       { title: '累计营收', width: 150, render: (_, r) => amount(r.revenue_total) },
       { title: '适用提点（分段提点）', width: 185, render: (_, r) => <Tooltip title={r.calculation?.problems.join('；')}><span>{r.rate_display || '待配置'}</span></Tooltip> },
     ] },
-    { title: '奖金', width: 150, align: 'right', render: (_, r) => <Tooltip title={r.calculation?.problems.join('；') || '公式结果'}><div>{amount(r.bonus)}{!!r.calculation?.overrides.includes('奖金') && <Tag color="blue">人工</Tag>}</div></Tooltip> },
+    { title: '奖金', width: 150, align: 'right', render: (_, r) => <Tooltip title={r.calculation?.problems.join('；') || '查看本笔奖金计算过程'}>
+      <button type="button" className="commission-link" aria-label={`查看奖金计算明细 ${r.order_no || r.row_id}`}
+        onClick={() => setDetail({row:r, tab:'bonus'})}>{r.bonus === null ? '待确认' : money(r.bonus)}
+        {!!r.calculation?.overrides.includes('奖金') && <Tag color="blue">人工</Tag>}
+      </button></Tooltip> },
     { title: '是否发放', dataIndex: 'is_paid', width: 110, render: value => flag(value) },
-    { title: '是否退款', dataIndex: 'is_refunded', width: 110, render: value => flag(value) },
+    { title: '是否扣回', width: 110, render: (_, row) => row.order_status === '退款' && !row.can_claw ? <Tooltip title="无法唯一匹配订单明细，暂不可扣回">{flag(row.is_clawed)}</Tooltip> : flag(row.is_clawed) },
     { title: '备注', width: 260, render: (_, r) => <div><div style={{ whiteSpace: 'pre-wrap' }}>{r.note || <span className="subtext">暂无备注</span>}</div>{data?.can_edit_note && <Button type="link" size="small" onClick={() => edit(r)}>确认 / 修改</Button>}</div> },
   ];
   function decorated(items: ColumnsType<RecordRow>): ColumnsType<RecordRow> {
@@ -103,15 +146,27 @@ export default function CommissionDataTable({ category }: { category: 'sales' | 
       return { ...column, key: String(column.title), title: category === 'sales' ? <SalesHeaderConfiguration title={String(column.title)} context={data?.rows[0]} onSaved={rulesSaved} /> : <MarketHeaderConfiguration title={String(column.title)} example={data?.rows[0]} onSaved={rulesSaved} /> };
     });
   }
-  return <Card className="reference-data-card commission-data-card" title={category === 'sales' ? '销售奖金表' : '市场奖金表'} extra={<Space><Button loading={exporting} onClick={async () => { setExporting(true); try { await downloadBonus(); } catch(e) { message.error((e as Error).message); } finally { setExporting(false); } }}>导出 XLSX</Button><BonusImport />{data?.can_edit && <RefundImportButton />}<Button icon={<ReloadOutlined />} loading={syncing} disabled={!data?.can_edit||syncing} onClick={syncLatest}>同步最新数据</Button></Space>}>
+  return <Card className="reference-data-card commission-data-card" title={<div className="commission-title">
+    {category === 'sales' ? '销售奖金表' : '市场奖金表'}{data && <SnapshotTime data={data} />}
+  </div>} extra={<Space><Button loading={exporting} onClick={async () => { setExporting(true); try { await downloadBonus(query.quarter); } catch(e) { message.error((e as Error).message); } finally { setExporting(false); } }}>导出 XLSX</Button><BonusImport /><Button icon={<ReloadOutlined />} loading={syncing} disabled={!data?.can_edit||syncing} onClick={syncLatest}>同步最新数据</Button></Space>}>
     {error && <Alert type="error" showIcon title={error} />}
-    <div className="reference-filters"><Input.Search aria-label="搜索提成确认明细" style={{ width: 290 }} placeholder="搜索订单、付款公司或BD" allowClear value={search} onChange={e => { setSearch(e.target.value); if (!e.target.value) setQuery(q => ({ ...q, search: '', page: 1 })); }} onSearch={value => setQuery(q => ({ ...q, search: value, page: 1 }))} />
-      <Select aria-label="提成确认季度" allowClear placeholder="全部季度" style={{ width: 140 }} value={query.quarter || undefined} onChange={value => setQuery(q => ({ ...q, quarter: value || '', page: 1 }))} options={(data?.options.quarters || []).map(value => ({ value, label: value }))} />
-      <Select aria-label="提成确认BD" allowClear showSearch placeholder="全部BD" style={{ width: 150 }} value={query.owner || undefined} onChange={value => setQuery(q => ({ ...q, owner: value || '', page: 1 }))} options={(data?.options.owners || []).map(value => ({ value, label: value }))} />
-      <div className="sales-source-controls"><Button onClick={() => { setSearch(''); setQuery(q => ({ ...q, search: '', quarter: '', owner: '', page: 1 })); }}>重置</Button>
+    <div className="reference-filters commission-filters"><Input.Search aria-label="搜索提成确认明细" style={{ width: 238 }} placeholder="搜索订单、付款公司或BD" allowClear value={search} onChange={e => { setSearch(e.target.value); if (!e.target.value) setQuery(q => ({ ...q, search: '', page: 1 })); }} onSearch={value => setQuery(q => ({ ...q, search: value, page: 1 }))} />
+      <Select aria-label="提成确认季度" allowClear placeholder="全部季度" style={{ width: 112 }} value={query.quarter || undefined} onChange={value => setQuery(q => ({ ...q, quarter: value || '', page: 1 }))} options={(data?.options.quarters || []).map(value => ({ value, label: value }))} />
+      <Select aria-label="提成确认BD" allowClear showSearch placeholder="全部BD" style={{ width: 112 }} value={query.owner || undefined} onChange={value => setQuery(q => ({ ...q, owner: value || '', page: 1 }))} options={(data?.options.owners || []).map(value => ({ value, label: value }))} />
+      <Select aria-label="付款公司筛选" showSearch allowClear placeholder="全部付款公司" style={{ width: 190 }} value={query.company || undefined} onChange={value => setQuery(q => ({ ...q, company: value || '', page: 1 }))} options={(data?.options.companies || []).map(value => ({ value, label: value }))} />
+      <Select aria-label="订单状态筛选" placeholder="订单状态" allowClear style={{width:104}} options={[{value:'yes',label:'退款'},{value:'normal',label:'正常'}]} value={query.is_refunded || undefined} onChange={value=>setQuery(q=>({...q,is_refunded:value||'',page:1}))}/>
+      {(['is_clawed', 'is_paid'] as const).map(field => {
+        const label = field === 'is_paid' ? '发放' : '扣回';
+        return <Select key={field} aria-label={`是否${label}筛选`} placeholder={`是否${label}`} style={{width:124}}
+          allowClear value={query[field] || undefined} options={statusChoices}
+          labelRender={({label: status}) => `${label}：${status}`}
+          onChange={value => setQuery(q => ({ ...q, [field]:value || '', page:1 }))} />;
+      })}
+      <div className="sales-source-controls"><Button onClick={() => { setSearch(''); setQuery(q => ({ ...q, search: '', quarter: '', owner: '', company: '', is_paid:'', is_clawed:'', is_refunded:'', page: 1 })); }}>重置</Button>
       <SalesSourceEntries /></div>
     </div>
     <BonusTableView<RecordRow> size="small" bordered rowKey="record_key" columns={decorated(columns)} dataSource={data?.rows || []} loading={loading} scroll={{ x: 3050, y: 480 }} pagination={{ current: query.page, pageSize: query.page_size, total: data?.total || 0, showSizeChanger: true, pageSizeOptions: [20, 50, 100], showTotal: total => `共 ${total.toLocaleString()} 条`, onChange: (page, page_size) => setQuery(q => ({ ...q, page: page_size === q.page_size ? page : 1, page_size })) }} locale={{ emptyText: <Empty description="当前条件下暂无记录" /> }} />
+    {detail && <CommissionDetail {...detail} category={category} onClose={() => setDetail(null)} />}
     <Modal title="订单提成确认" width={560} open={!!record} onCancel={() => setRecord(null)} confirmLoading={saving} okText="保存备注" onOk={async () => {
       if (!record) return;
       try {

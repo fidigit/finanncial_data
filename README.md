@@ -1,10 +1,17 @@
-# 商务数据分析网站 v0.1.4
+# 商务数据分析网站 v0.1.7
 
 根据《BD奖金计算与查询系统_最终需求文档_V1.0.md》实现的系统设计与可运行基础版。
 
-当前版本：`v0.1.4`。仓库：[fidigit/finanncial_data](https://github.com/fidigit/finanncial_data)。
+当前版本：`v0.1.7`。仓库：[fidigit/finanncial_data](https://github.com/fidigit/finanncial_data)。
 
-MySQL密码配置：[v0.0.9发布说明](docs/release-v0.0.9.md)。原目录升级命令沿用[v0.0.7部署步骤](docs/release-v0.0.7.md)。
+MySQL密码配置：[v0.0.9发布说明](docs/release-v0.0.9.md)。Windows 已有 SQLite 部署请先停止旧服务，在项目目录执行以下命令。
+
+~~~powershell
+git pull --ff-only origin main
+if ($LASTEXITCODE -eq 0) { powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\upgrade-windows.ps1 -Port 8787 }
+~~~
+
+脚本使用原有 data/app.db 和 data/mysql-buss-connection.json，备份到 backups 后构建并启动。启动时立即同步订单和退款两个最新分区。查看控制台 MySQL sync OK 确认分区日期。保持服务运行，每天北京时间 06:00 自动同步，失败每 15 分钟重试。普通启动默认补跑错过的同步，BD_SYNC_ON_START=true 可强制启动同步。
 
 跨机器Windows部署及数据保留操作：[v0.0.6跨机器部署与数据迁移](docs/deployment-v0.0.6-transfer.md)。
 
@@ -15,7 +22,7 @@ MySQL密码配置：[v0.0.9发布说明](docs/release-v0.0.9.md)。原目录升�
 
 ## 当前功能
 
-首页包含业务参考数据、销售奖金、市场奖金和会议奖金。支持BD身份归类与本人数据隔离，销售固定公式及可调全局参数、按季度营收目标、按年份服务方案，备注维护及受控XLSX状态回传。统一奖金 XLSX 包含按姓名拆分的销售、市场及一张会议工作表。只读列无填充、深灰字体，回传核对当前账号最新版本后仅更新发放状态。管理员可在销售、市场表或「数据导入」上传退款订单 CSV/XLSX，匹配销售和市场的订单号。
+首页包含业务参考数据、销售奖金、市场奖金和会议奖金。支持BD身份归类与本人数据隔离，销售固定公式及可调全局参数、按季度营收目标、按年份服务方案，备注维护及受控XLSX状态回传。统一奖金 XLSX 包含按姓名拆分的销售、市场及一张会议工作表。只读列无填充、深灰字体，回传核对当前账号最新版本，管理员可同时更新发放和退款明细的扣回状态，BD 仅可更新本人发放。订单状态来自 MySQL。
 
 账号、密码哈希、权限、主题、数据源/数据集查询配置、奖金方案、季度目标、备注与状态均保存在数据库；原始查询数据来自CSV，源头样例另保存在data目录。跨机器必须迁移运行数据，不能仅克隆代码。参见[v0.0.6部署命令](docs/deployment-v0.0.6-transfer.md)。
 

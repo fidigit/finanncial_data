@@ -48,6 +48,9 @@ def test_sales_cross_target_and_full_quarter_gate():
     assert rows[1]['rate_display'] == '10.0% / 15.00%'
     assert rows[1]['calculation']['inside_basis'] == '10000.00'
     assert rows[1]['calculation']['crossing'] is True
+    parts = rows[1]['calculation']['segments']
+    assert [Decimal(part['rate']) for part in parts] == [Decimal('0.10'), Decimal('0.15')]
+    assert sum(Decimal(part['amount']) for part in parts) == Decimal(rows[1]['bonus'])
     # Exactly reaching target stays at base rate; gate is inclusive and retroactive to all rows.
     rows = calculate_sales([sales_case('15000', target='30000', threshold='30000'), sales_case('15000', target='30000', threshold='30000', row_id=2)])
     assert all(Decimal(r['bonus']) == 1500 for r in rows)
@@ -122,7 +125,7 @@ def test_sales_inputs_scope_recalculation_and_market_isolation(business_accounts
         assert first['bonus'] == filtered['bonus'] and first['revenue_total'] == filtered['revenue_total']
         names, exported = workbook_sheets(manager.get('/api/bonus-export/sales', params={'owner': '何卫', 'quarter': row['quarter']}).content)
         assert names == ['奖金汇总表', '销售-何卫', '会议']
-        exported_bonus = exported[1][1][15].find('{http://schemas.openxmlformats.org/spreadsheetml/2006/main}v').text
+        exported_bonus = exported[1][1][16].find('{http://schemas.openxmlformats.org/spreadsheetml/2006/main}v').text
         assert Decimal(exported_bonus) == Decimal(first['bonus'])
         assert manager.get('/api/commission-data?category=market').json()['total'] == market_before['total']
         bad = {**query, 'version': 0, 'note': '测试无效变量', 'variables': {'split_amount': 2, 'split_total': 1}}
@@ -744,7 +747,7 @@ def test_fixed_eligibility_api_locks_rule_and_previews_global_parameter(business
         assert [item for item in manager.get('/api/sales-formulas/definitions').json()['definitions'] if item['column'] != 'S'] == others
         names,sheets = workbook_sheets(manager.get('/api/bonus-export/sales',params={'owner':'何卫'}).content)
         index = next(i for i,row in enumerate(after['rows']) if row['record_key'] == chosen['record_key'])
-        assert Decimal(sheets[1][index+1][15].find('{http://schemas.openxmlformats.org/spreadsheetml/2006/main}v').text) == 0
+        assert Decimal(sheets[1][index+1][16].find('{http://schemas.openxmlformats.org/spreadsheetml/2006/main}v').text) == 0
     with client_as('何卫','Test-only-password!') as bd:
         assert bd.post('/api/sales-formulas/eligibility/preview',json=payload).status_code == 403
 
@@ -787,7 +790,7 @@ def test_fixed_rule_parameter_whitelist_preview_persistence_scope_and_export(bus
         assert manager.get('/api/commission-data?category=market').json()==market
         _,sheets=workbook_sheets(manager.get('/api/bonus-export/sales',params={'owner':'何卫'}).content)
         index=next(i for i,row in enumerate(after['rows']) if row['record_key']==chosen['record_key'])
-        assert Decimal(sheets[1][index+1][15].find('{http://schemas.openxmlformats.org/spreadsheetml/2006/main}v').text)==Decimal(new['bonus'])
+        assert Decimal(sheets[1][index+1][16].find('{http://schemas.openxmlformats.org/spreadsheetml/2006/main}v').text)==Decimal(new['bonus'])
         restore=manager.put('/api/sales-formulas/parameters/X',json={**body,'version':version,'parameters':{'self_rate':'10'}})
         assert restore.status_code==200
         assert manager.get('/api/commission-data',params={'category':'sales','owner':'何卫','page_size':100}).json()['rows']==before['rows']
@@ -805,7 +808,7 @@ def test_fixed_cumulative_scope_and_segmented_parameters_affect_downstream():
     a=sales_case('100',enabled=False,threshold='150',target='1000');a['period']['include_ineligible']=False
     b=sales_case('100',row_id=2,threshold='150',target='1000');b['period']['include_ineligible']=False
     excluded=calculate_sales([a,b])
-    assert Decimal(excluded[1]['revenue_total'])==100 and Decimal(excluded[1]['bonus'])==0
+    assert Decimal(excluded[1]['revenue_total'])==200 and Decimal(excluded[1]['bonus'])==10
     a=sales_case('100',target='150');b=sales_case('100',row_id=2,target='150')
     for record in [a,b]:record['period'].update(self_rate='12',self_excess='25')
     crossed=calculate_sales([a,b])
@@ -921,7 +924,7 @@ def test_global_service_source_parameters_targets_and_exports(business_accounts,
             if not name.startswith('销售-'):
                 continue
             vip=[r for r in sheet[1:] if r[4].find('{http://schemas.openxmlformats.org/spreadsheetml/2006/main}is/{http://schemas.openxmlformats.org/spreadsheetml/2006/main}t').text=='团队VIP']
-            assert vip and all(Decimal(r[15].find('{http://schemas.openxmlformats.org/spreadsheetml/2006/main}v').text)==0 for r in vip)
+            assert vip and all(Decimal(r[16].find('{http://schemas.openxmlformats.org/spreadsheetml/2006/main}v').text)==0 for r in vip)
         for kind in ['services','targets','constants']:
             source=manager.get('/api/sales-workspace/sources/'+kind).json()
             assert source['active'] is True and source['sample'] is False
@@ -1068,7 +1071,7 @@ def test_v005_annual_plan_edit_new_service_year_isolation_and_inheritance(busine
         market=manager.get('/api/commission-data?category=market&owner=周政&search=收费系统户数').json()['rows']
         assert market and all(r['enabled'] is False for r in market)
         _,sheets=workbook_sheets(manager.get('/api/bonus-export/sales?owner=何卫&search=收费系统户数').content)
-        assert all(Decimal(r[15].find('{http://schemas.openxmlformats.org/spreadsheetml/2006/main}v').text)==0 for r in sheets[1][1:])
+        assert all(Decimal(r[16].find('{http://schemas.openxmlformats.org/spreadsheetml/2006/main}v').text)==0 for r in sheets[1][1:])
         version=saved.json()['version']
         assert manager.put('/api/bonus-config/plans/2026',json={'version':version,'rows':[{'service':'收费系统户数','enabled':True}]*2}).status_code==422
         assert manager.put('/api/bonus-config/plans/2026',json={'version':version,'rows':[{'service':'收费系统户数','enabled':'是'}]}).status_code==422
@@ -1160,14 +1163,17 @@ def test_v006_protected_workbook_styles_validation_and_unique_versions(v006_acco
             sheet=ET.fromstring(book.read('xl/worksheets/sheet2.xml'))
             assert sheet.find('m:sheetProtection',ns).get('sheet')=='1'
             assert sheet.find('m:sheetProtection',ns).get('autoFilter')=='0'
-            assert sheet.find('m:autoFilter',ns).get('ref').startswith('A1:T')
-            assert len(sheet.find('m:sheetData/m:row',ns))==20
-            assert sheet.find('.//m:c[@r="T1"]//m:t',ns).text=='订单id'
-            assert sheet.find('.//m:c[@r="T2"]//m:t',ns).text==row['order_no']
-            assert sheet.find('.//m:c[@r="T2"]',ns).get('s')=='1'
+            assert sheet.find('m:autoFilter',ns).get('ref').startswith('A1:U')
+            assert len(sheet.find('m:sheetData/m:row',ns))==21
+            assert sheet.find('.//m:c[@r="U1"]//m:t',ns).text=='订单id'
+            assert sheet.find('.//m:c[@r="U2"]//m:t',ns).text==row['order_no']
+            assert sheet.find('.//m:c[@r="U2"]',ns).get('s')=='1'
             assert sheet.find('m:sheetViews/m:sheetView/m:pane',ns).get('ySplit')=='1'
-            for ref,style in [('A2','1'),('P2','1'),('S2','1'),('Q2','2'),('R2','1'),('Q1','3')]:
+            for ref,style in [('A2','1'),('P2','1'),('T2','1'),('R2','2'),('S2','2'),('Q1','3')]:
                 assert sheet.find('.//m:c[@r="'+ref+'"]',ns).get('s')==style
+            assert sheet.find('.//m:c[@r="S2"]//m:t',ns).text=='待确认'
+            last_row = len(sheet.findall('m:sheetData/m:row',ns))
+            assert sheet.find(f'm:dataValidations/m:dataValidation[@sqref="S2:S{last_row}"]',ns) is not None
             validation=sheet.find('m:dataValidations/m:dataValidation',ns)
             assert validation.get('type')=='list' and validation.get('allowBlank')=='0' and validation.get('errorStyle')=='stop'
             assert validation.find('m:formula1',ns).text=='"是,否,待确认"'
@@ -1179,7 +1185,7 @@ def test_v006_protected_workbook_styles_validation_and_unique_versions(v006_acco
             xfs=styles.find('m:cellXfs',ns)
             assert xfs[1].find('m:protection',ns).get('locked')=='1' and xfs[2].find('m:protection',ns).get('locked')=='0'
             assert b'BDExport' in book.read('docProps/custom.xml')
-        tampered=patch_xlsx(first.content,{'xl/worksheets/sheet2.xml':{'T2':'changed-order-id'}})
+        tampered=patch_xlsx(first.content,{'xl/worksheets/sheet2.xml':{'U2':'changed-order-id'}})
         assert manager.post('/api/bonus-import/all/preview',params={'filename':name},content=tampered).status_code==422
         second,_,_=export_one(manager)
         assert second.headers['x-export-version']=='20261112-120000_v2'
@@ -1200,8 +1206,8 @@ def test_v006_protected_workbook_styles_validation_and_unique_versions(v006_acco
         from urllib.parse import unquote
         full_name = unquote(meeting.headers['content-disposition'].split("filename*=UTF-8''")[1])
         updates = {
-            f'xl/worksheets/sheet{names.index("销售-何卫")+1}.xml': {'Q2': '是'},
-            f'xl/worksheets/sheet{names.index("市场-周政")+1}.xml': {'Q2': '否'},
+            f'xl/worksheets/sheet{names.index("销售-何卫")+1}.xml': {'R2': '是'},
+            f'xl/worksheets/sheet{names.index("市场-周政")+1}.xml': {'R2': '否'},
         }
         tampered = patch_xlsx(meeting.content, {**updates, 'xl/worksheets/sheet1.xml': {'A2':'改统计周期'}})
         assert manager.post('/api/bonus-import/all', params={'filename':full_name}, content=tampered).status_code == 422
@@ -1242,7 +1248,7 @@ def test_v006_note_preloads_generated_text_and_preserves_other_confirmation_fiel
 def test_v006_roundtrip_preview_commit_only_status_and_no_replay(v006_accounts,kind,owner):
     with client_as() as manager:
         exported,filename,original=export_one(manager,kind,owner)
-        edited=patch_xlsx(exported.content,{'xl/worksheets/sheet2.xml':{'Q2':'是'}})
+        edited=patch_xlsx(exported.content,{'xl/worksheets/sheet2.xml':{'R2':'是'}})
         url='/api/bonus-import/all'
         preview=manager.post(url+'/preview',params={'filename':filename},content=edited)
         assert preview.status_code==200,preview.text
@@ -1272,15 +1278,24 @@ def test_v006_rejects_old_renamed_foreign_and_other_kind_files(v006_accounts):
     with client_as('何卫','Test-only-password!') as bd:
         assert bd.post('/api/bonus-import/all/preview',params={'filename':new_name},content=newest.content).status_code==409
         own,own_name,_=export_one(bd)
+        import io, zipfile
+        from xml.etree import ElementTree as ET
+        with zipfile.ZipFile(io.BytesIO(own.content)) as book:
+            sheet = ET.fromstring(book.read('xl/worksheets/sheet2.xml'))
+            for ref in ('R2','S2'):
+                assert sheet.find(f'.//{{*}}c[@r="{ref}"]').get('s') == '2'
+        claw = patch_xlsx(own.content,{'xl/worksheets/sheet2.xml':{'S2':'是'}})
+        assert bd.post('/api/bonus-import/all/preview',params={'filename':own_name},content=claw).status_code == 403
+        assert bd.post('/api/bonus-import/claw/preview',params={'filename':own_name},content=claw).status_code == 403
         assert bd.post('/api/bonus-import/all/preview',params={'filename':own_name},content=newest.content).status_code==409
-        edited=patch_xlsx(own.content,{'xl/worksheets/sheet2.xml':{'Q2':'是'}})
+        edited=patch_xlsx(own.content,{'xl/worksheets/sheet2.xml':{'R2':'是'}})
         result=bd.post('/api/bonus-import/all',params={'filename':own_name},content=edited)
         assert result.status_code==200,result.text
         assert {r['owner'] for r in bd.get('/api/commission-data?category=sales').json()['rows']}=={'何卫'}
 
 
 @pytest.mark.parametrize('updates',[
-    {'A2':'2027Q1'},{'P2':99999},{'S2':'私改备注'},{'Q2':'已发放'},{'Q2':''},{'R2':'是'},{'Q2':'=1+1'},
+    {'A2':'2027Q1'},{'P2':99999},{'T2':'私改备注'},{'R2':'已发放'},{'R2':''},{'S2':'是'},{'R2':'=1+1'},
 ])
 def test_v006_rejects_locked_cells_invalid_flags_and_formulas(v006_accounts,updates):
     with client_as() as manager:
@@ -1298,11 +1313,11 @@ def test_v006_atomic_validation_and_changes_after_export_require_new_file(v006_a
         result=manager.get('/api/bonus-export/sales?owner=何卫')
         from urllib.parse import unquote
         filename=unquote(result.headers['content-disposition'].split("filename*=UTF-8''")[1])
-        edited=patch_xlsx(result.content,{'xl/worksheets/sheet2.xml':{'Q2':'是','Q3':'是','R3':'未知'}})
+        edited=patch_xlsx(result.content,{'xl/worksheets/sheet2.xml':{'R2':'是','R3':'是','S3':'未知'}})
         assert manager.post('/api/bonus-import/all',params={'filename':filename},content=edited).status_code==422
         before=manager.get('/api/commission-data?category=sales&owner=何卫').json()['rows']
         assert before[0]['version']==before[1]['version']==0
-        valid=patch_xlsx(result.content,{'xl/worksheets/sheet2.xml':{'Q2':'是','Q3':'是'}})
+        valid=patch_xlsx(result.content,{'xl/worksheets/sheet2.xml':{'R2':'是','R3':'是'}})
         assert manager.post('/api/bonus-import/all/preview',params={'filename':filename},content=valid).status_code==200
         assert manager.put('/api/commission-data/note',json={'record_key':before[1]['record_key'],'version':0,'note':'导出后另一位同事更新'}).status_code==200
         assert manager.post('/api/bonus-import/all',params={'filename':filename},content=valid).status_code==409
@@ -1343,7 +1358,7 @@ def test_v006_rejects_stale_calculations_and_unsafe_archives(v006_accounts):
             key='commission_service_'+__import__('hashlib').sha256(row['service'].encode()).hexdigest()[:40]
             db.add(SystemSetting(key=key,value=json.dumps({'enabled':True,'note':'导出后变更服务规则'}),version=1))
             db.commit()
-        edited=patch_xlsx(exported.content,{'xl/worksheets/sheet2.xml':{'Q2':'是'}})
+        edited=patch_xlsx(exported.content,{'xl/worksheets/sheet2.xml':{'R2':'是'}})
         result=manager.post('/api/bonus-import/all',params={'filename':filename},content=edited)
         assert result.status_code==409,result.text
         assert manager.get('/api/bonus-import/latest').json()['consumed'] is False
@@ -1472,8 +1487,8 @@ def test_single_order_eligibility_override_recalculates_and_preserves_other_fiel
         assert export.status_code==200
         _,sheets=workbook_sheets(export.content)
         ns='{http://schemas.openxmlformats.org/spreadsheetml/2006/main}'
-        assert sheets[1][1][7].find('.//'+ns+'t').text=='否'
-        assert Decimal(sheets[1][1][15].find(ns+'v').text)==0
+        assert sheets[1][1][8].find('.//'+ns+'t').text=='否'
+        assert Decimal(sheets[1][1][16].find(ns+'v').text)==0
         assert manager.put('/api/commission-data/eligibility',json={**body,'version':changed['version'],'enabled':True}).status_code==200
         changed=rows()[0]
         assert changed['enabled'] is True and changed['bonus']==original_bonus
@@ -1507,6 +1522,10 @@ def test_mysql_sync_config_permissions_success_and_sanitized_failure(business_ac
         monkeypatch.setattr(source_sync,'sync_snapshot',success)
         result=manager.post('/api/source-sync/mysql')
         assert result.status_code==200 and result.json()['rows']==123
+        from backend.app import last_order_sync
+        with Session(engine) as session:
+            successful = last_order_sync(session)
+            assert successful['date'] == '2026-11-16' and successful['at']
         assert received[0]['password']=='test-only-secret' and 'test-only-secret' not in result.text
         source_sync.sync_lock.acquire()
         try:
@@ -1518,6 +1537,8 @@ def test_mysql_sync_config_permissions_success_and_sanitized_failure(business_ac
         monkeypatch.setattr(source_sync,'sync_snapshot',failure)
         result=manager.post('/api/source-sync/mysql')
         assert result.status_code==502 and '1045' in result.text and 'test-only-secret' not in result.text
+        with Session(engine) as session:
+            assert last_order_sync(session) == successful
         assert not source_sync.sync_lock.locked()
     with client_as('何卫','Test-only-password!') as bd:
         assert bd.post('/api/source-sync/mysql').status_code==403
@@ -1590,3 +1611,154 @@ def test_v010_refund_csv_matches_both_roles_and_is_idempotent(v006_accounts, mon
             assert {r['order_no']:r['is_refunded'] for r in rows} == (
                 {'MATCH':True,'KEEP':None} if kind == 'sales' else {'MATCH':True}
             )
+
+def test_partial_refund_retains_original_and_creates_quarter_balance(v006_accounts, monkeypatch, tmp_path):
+    source = tmp_path / 'partial.csv'
+    with source.open('w', encoding='utf-8-sig', newline='') as stream:
+        writer = csv.DictWriter(stream, fieldnames=fixture_columns)
+        writer.writeheader()
+        writer.writerow({'季度':'2026Q3','BD姓名':'何卫','付费时间':'2026-09-01','订单号':'id1',
+                         '订单金额':'10000','付费项目':'团队VIP','首购/续费':'首购'})
+    monkeypatch.setenv('REFERENCE_CSV_PATH', str(source))
+    with client_as() as manager:
+        def rows(quarter):
+            return manager.get('/api/commission-data', params={'category':'sales','quarter':quarter}).json()['rows']
+        def upload(amount, date):
+            content = f'订单号,订单金额,退款时间\nid1,{amount},{date}\n'.encode()
+            return manager.post('/api/bonus-refunds',params={'filename':'refund.csv'},content=content)
+        before = rows('2026Q3')[0]
+        for _ in range(2):
+            assert upload(8000,'2026-10-01').status_code == 200
+        original = rows('2026Q3')[0]
+        assert original['is_refunded'] is True
+        for field in ('order_amount','bonus_basis','revenue_total','bonus'):
+            assert original[field] == before[field]
+        balance, = rows('2026Q4')
+        details = manager.get('/api/commission-data/order', params={'record':balance['record_key']}).json()
+        assert details['refunds'][0]['date'].startswith('2026-10-01')
+        assert Decimal(details['refunds'][0]['amount']) == 8000
+        assert {r['is_balance'] for r in details['related']} == {True, False}
+        assert [r['quarter'] for r in details['related'] if r['current']] == ['2026Q4']
+        assert balance['order_no']=='id1' and balance['is_refunded'] is False
+        assert float(balance['order_amount']) == float(balance['bonus_basis']) == float(balance['revenue_total']) == 2000
+        assert upload(3000,'2026-11-01').status_code == 422
+        assert upload(2000,'2026-11-01').status_code == 200
+        assert len(rows('2026Q4')) == 1 and rows('2026Q4')[0]['is_refunded'] is True
+
+
+def test_commission_filters_and_order_scope(v006_accounts, monkeypatch, tmp_path):
+    from backend.app import SystemSetting
+    from backend.commission_data import record_key
+    source = tmp_path / 'orders.csv'
+    keys = []
+    with source.open('w', encoding='utf-8-sig', newline='') as stream, Session(engine) as db:
+        writer = csv.DictWriter(stream, fieldnames=fixture_columns + ['_source_id', '_share_amount'])
+        writer.writeheader()
+        for owner in ('何卫', '周政'):
+            for index, flag in enumerate([None, True, False, False]):
+                row = {'季度':'2026Q3', 'BD姓名':owner, '付费时间':f'2026-09-0{index+1} 08:09:10',
+                       '订单号': ['multi','multi','other','multi-extra'][index],
+                       '付款户名':'乙公司' if index == 3 else '甲公司', '订单金额':'4000',
+                       '付费项目':'短信' if not index else '团队VIP', '首购/续费':'首购',
+                       '_source_id':f'ux-{owner}-{index}', '_share_amount':'2000', '直接/间接收入':'直接收入'}
+                writer.writerow(row)
+                key = record_key({'values': row})
+                keys.append(key)
+                if flag is not None:
+                    db.add(SystemSetting(key=key, version=1, value=json.dumps({'is_paid':flag, 'is_refunded':not flag})))
+        db.commit()
+    monkeypatch.setenv('REFERENCE_CSV_PATH', str(source))
+    with client_as() as manager:
+        for kind in ('sales', 'market'):
+            def retrieve(**params):
+                result = manager.get('/api/commission-data', params={'category':kind, **params})
+                assert result.status_code == 200
+                return result.json()
+            all_rows = retrieve()
+            assert all_rows['snapshot_updated_at'] and all_rows['last_sync'] is None
+            selected = retrieve(company='甲公司', is_refunded='yes', is_paid='no', page_size=1)
+            assert selected['total'] == 1
+            assert selected['rows'][0] == all_rows['rows'][2]
+            assert retrieve(is_refunded='pending', is_paid='pending')['total'] == 1
+            assert retrieve(is_refunded='no', is_paid='yes')['total'] == 1
+            assert retrieve(is_refunded='no', is_paid='no')['total'] == 0
+            assert retrieve(is_paid='no', page_size=1, page=2)['rows'][0] == all_rows['rows'][3]
+        info = manager.get('/api/commission-data/order', params={'record':keys[0]}).json()
+        assert len(info['related']) == 4
+        assert {r['category'] for r in info['related']} == {'market', 'sales'}
+        assert sum(r['current'] for r in info['related']) == 1
+        assert info['related'][0]['paid_at'].endswith('08:09:10')
+    with client_as('何卫','Test-only-password!') as bd:
+        info = bd.get('/api/commission-data/order', params={'record':keys[0]}).json()
+        assert {r['owner'] for r in info['related']} == {'何卫'}
+        assert bd.get('/api/commission-data/order', params={'record':keys[4]}).status_code == 404
+
+
+def test_clawback_survives_source_refresh(v006_accounts,monkeypatch,tmp_path):
+    from backend.bonus_rules import TARGETS_KEY
+    from backend.app import SystemSetting
+    from urllib.parse import unquote
+    source=tmp_path/'orders.csv'
+    monkeypatch.setenv('REFERENCE_CSV_PATH',str(source))
+    def write(source_id):
+        with source.open('w',encoding='utf-8-sig',newline='') as stream:
+            writer=csv.DictWriter(stream,fieldnames=fixture_columns+['_source_id','_share_amount','_refund_line'])
+            writer.writeheader()
+            writer.writerow({'季度':'2026Q3','BD姓名':'何卫','付费时间':'2026-09-01','订单号':'recover-test',
+                '付费项目':'团队VIP','首购/续费':'首购','订单金额':'50000','_share_amount':'50000','_refund_line':'1','_source_id':source_id})
+    write('start')
+    with client_as() as manager:
+        from backend.bonus_v2 import save_setting
+        with Session(engine) as db:
+            old=db.get(SystemSetting,TARGETS_KEY)
+            save_setting(db,TARGETS_KEY,json.dumps({'rows':[{'BD姓名':'何卫','季度':'2026Q3','直接营收目标':'100000'}]}),old.version if old else 0)
+            db.commit()
+        def row():
+            return manager.get('/api/commission-data?category=sales').json()['rows'][0]
+        before=row()
+        assert Decimal(before['bonus'])==5000
+        for flag in ('是','否'):
+            exported=manager.get('/api/bonus-export/all')
+            name=unquote(exported.headers['content-disposition'].split("filename*=UTF-8''")[1])
+            edited=patch_xlsx(exported.content,{'xl/worksheets/sheet2.xml':{'S2':flag}})
+            for path in ('/preview',''):
+                res=manager.post('/api/bonus-import/claw'+path,params={'filename':name},content=edited)
+                assert res.status_code==200,res.text
+                assert res.json()['changed_count']==1
+            write('changed-'+flag)
+            after=row()
+            assert Decimal(after['bonus'])==(0 if flag=='是' else 5000)
+            assert after['is_clawed']==(flag=='是')
+            assert after['revenue_total']==before['revenue_total']
+
+
+def test_quarter_bound_bonus_import(v006_accounts, monkeypatch, tmp_path):
+    from urllib.parse import unquote
+    source = tmp_path / 'quarter.csv'
+    monkeypatch.setenv('REFERENCE_CSV_PATH', str(source))
+    with source.open('w', encoding='utf-8-sig', newline='') as stream:
+        writer = csv.DictWriter(stream, fieldnames=fixture_columns + ['_source_id','_share_amount','_refund_line'])
+        writer.writeheader()
+        for owner in ('何卫','周政'):
+            for quarter, month in [('2026Q3','09'), ('2026Q4','10')]:
+                writer.writerow({'BD姓名':owner, '季度':quarter, '付费时间':f'2026-{month}-01',
+                    '订单号':'shared-quarter-example','付费项目':'团队VIP','首购/续费':'首购',
+                    '订单金额':'5000','_share_amount':'5000','_source_id':owner+quarter,'_refund_line':'1'})
+    with client_as() as manager:
+        export = manager.get('/api/bonus-export/all?quarter=2026Q3')
+        filename = unquote(export.headers['content-disposition'].split("filename*=UTF-8''")[1])
+        names, sheets = workbook_sheets(export.content)
+        assert '2026Q4' not in ''.join(t for sheet in sheets for r in sheet for t in r.itertext())
+        updates = {}
+        for name in ('销售-何卫','市场-周政'):
+            index = names.index(name)
+            assert len(sheets[index]) == 2
+            updates[f'xl/worksheets/sheet{index+1}.xml'] = {'R2':'是','S2':'是'}
+        body = patch_xlsx(export.content, updates)
+        result = manager.post('/api/bonus-import/all', params={'filename':filename}, content=body)
+        assert result.status_code == 200, result.text
+        assert result.json()['changed_count'] == 4
+        for category in ('sales','market'):
+            rows = manager.get('/api/commission-data?category='+category).json()['rows']
+            assert {r['quarter']:(r['is_paid'],r['is_clawed']) for r in rows} == {
+                '2026Q3':(True,True), '2026Q4':(None,None)}

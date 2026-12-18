@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 from backend.app import (app, database, current_user, admin, SystemSetting, audit,
                          commission_snapshot, project_row, service_key, record_key, refund_key, with_display_note)
 from backend.bonus_v2 import save_setting
+from backend.commission_data import bonus_segments, commission_page, apply_clawbacks
 from backend.bonus_rules import GLOBAL_KEY, shared_service_rule, source_target, target_entry, target_member_active, order_year, YEAR_PLAN_PREFIX
 from backend.sales_expression import SPECS, RULE_PARAMETERS, FormulaError, evaluate_formula, parse_formula
 
@@ -58,7 +59,7 @@ class OrderInputs(BaseModel):
 
 PERIOD_FIELDS = [
     ('target', 'W 当季度目标（元）', 'number'), ('threshold', 'X 适用提点 · 公式常数（奖金计算基数合计下限，元）', 'number'),
-    ('vip_minimum', 'R 所购服务是否计发提成 · 公式常数（团队VIP订单收款金额下限，元）', 'number'), ('include_ineligible', 'T 累计营收 / X 适用提点 · 计算口径（是否包含不计发提成订单）', 'boolean'),
+    ('vip_minimum', 'R 所购服务是否计发提成 · 公式常数（团队VIP订单收款金额下限，元）', 'number'),
     ('self_rate', 'X 适用提点 / AA 提成计算2 · 自拓、目标内（%）', 'number'), ('self_excess', 'X 适用提点 / AA 提成计算2 · 自拓、超额（%）', 'number'),
     ('market_rate', 'X 适用提点 / AA 提成计算2 · 市场推荐、目标内（%）', 'number'), ('market_excess', 'X 适用提点 / AA 提成计算2 · 市场推荐、超额（%）', 'number'),
     ('partner_rate', 'X 适用提点 / AA 提成计算2 · 协会/合伙人、目标内（%）', 'number'), ('partner_excess', 'X 适用提点 / AA 提成计算2 · 协会/合伙人、超额（%）', 'number'),
@@ -83,7 +84,7 @@ FORMULAS = [
     {'field': 'bonus_basis', 'title': '奖金计算基数', 'expression': 'K = ROUND(H × J, 2)；已有人工基数覆盖优先并标记', 'variables': ['H订单金额、J分摊比例', '人工基数覆盖：确认/修改，可清空恢复公式'], 'excel': 'K'},
     {'field': 'market_bd', 'title': '市场渠道', 'expression': '显示订单变量中的市场推荐BD姓名；O确认是否市场推荐，用于推导U渠道', 'variables': ['O是否市场推荐、市场BD姓名：订单变量', '来源订单渠道信息；单填姓名不自动确认推荐资格'], 'excel': 'O / U'},
     {'field': 'referral', 'title': '转介绍', 'expression': 'L为是时显示协会/合伙人及M名称；否则保留来源转介绍信息；客户推荐不自动套协会提点', 'variables': ['L是否协会/合伙人推荐、M名称：订单变量', 'U成单渠道：可明确确认；N推广金额仅核对'], 'excel': 'L / M / N / U'},
-    {'field': 'revenue_total', 'title': '累计营收', 'expression': 'T = 同BD同季度按付款时间排序，截至本单的K累计；先计算全季度，再搜索/筛选/分页', 'variables': ['BD、季度、完整付款时间、K基数', '累计口径：默认包括不计提订单，保留来源重复行', '关闭包含不计提订单时，未知资格会阻断累计'], 'excel': 'T'},
+    {'field': 'revenue_total', 'title': '累计营收', 'expression': 'T = 同BD同季度按付款时间排序，截至本单的K累计；先计算全季度，再搜索/筛选/分页', 'variables': ['BD、季度、完整付款时间、K基数', '按本人分摊基数累计，包含不计提订单'], 'excel': 'T'},
     {'field': 'confirmed_rate', 'title': '适用提点（分段提点）', 'expression': '未计提或全季度基数<门槛：0；续费：目标内3%/超额5%；首购：渠道目标内/超额率，跨档显示两段', 'variables': ['W季度目标按BD季度；起提门槛、各渠道提点为全局参数', 'S资格、G首购/续费、U渠道、T累计、K本单基数', 'V超额、Z跨档：后台自动计算，不手工赋值', '人工提点覆盖：确认/修改，可清空恢复公式'], 'excel': 'X / U / V / W / Z'},
     {'field': 'bonus', 'title': '奖金', 'expression': '目标内基数=min(K,max(W-本单前累计,0))；超额基数=K-目标内基数；AB=两段基数分别×提点之和；续费同样按目标内/超额两段计奖；不计提/未起提=0', 'variables': ['K、S、G、U、T、W、季度总基数、门槛、各提点', 'Y普通提成、AA分段提成、Z跨档：自动中间量', '人工奖金覆盖优先并标记，不自动发放；计算保留精度，页面显示2位'], 'excel': 'Y / Z / AA / AB'},
     {'field': 'is_refunded', 'title': '是否退款', 'expression': '退款 CSV 订单号命中为是；保留其它订单已记录的退款状态；不自动冲减奖金', 'variables': ['AH退款日期、AI订单号、AJ原订单时间、AK商品、AM金额：订单变量', 'AL退款期间由AH生成；发放状态仍为人工确认'], 'excel': 'AH:AM'},
@@ -109,7 +110,7 @@ def stored(settings, key, default):
 
 def global_parameters(settings):
     defaults = PeriodInputs().model_dump(mode='json')
-    return {key: value for key, value in {**defaults, **stored(settings, GLOBAL_KEY, {})}.items() if key in defaults and key != 'target'}
+    return {key: value for key, value in {**defaults, **stored(settings, GLOBAL_KEY, {}), 'include_ineligible': True}.items() if key in defaults and key != 'target'}
 
 
 def effective_target(settings, owner, quarter):
@@ -198,16 +199,15 @@ def calculate_sales(records, expressions=None):
         groups[(row['owner'].strip(), row['quarter'])].append(item)
     for (owner, quarter), group in groups.items():
         p = group[0]['period']
-        bad_group = any(i['basis'] is None or i['stamp'] is None or (not p['include_ineligible'] and i['row']['enabled'] is None) for i in group) or not quarter
-        def included(i): return i['basis'] if p['include_ineligible'] or i['row']['enabled'] else Decimal(0)
-        quarter_total = None if bad_group else sum((included(i) for i in group), Decimal(0))
+        bad_group = any(i['basis'] is None or i['stamp'] is None for i in group) or not quarter
+        quarter_total = None if bad_group else sum((i['basis'] for i in group), Decimal(0))
         accumulated = Decimal(0)
         upgraded = False
         for item in sorted(group, key=lambda i: (i['stamp'] or datetime.max, i['row']['row_id'])):
             row, basis, channel, context = item['row'], item['basis'], item['channel'], dict(item['context'])
             c, problems = row['confirmation'], item['problems']
             before = accumulated
-            context.update({'前序累计': before, '本单计入基数': included(item) if not bad_group else None})
+            context.update({'前序累计': before, '本单计入基数': basis if not bad_group else None})
             accumulated = execute(item, 'T', context) if not bad_group else None
             target = decimal(p['target'])
             over_target = (upgraded or accumulated > target) if accumulated is not None and target is not None else None
@@ -224,6 +224,7 @@ def calculate_sales(records, expressions=None):
             rate = execute(item, 'X', context)
             bonus = inside = excess = segmented_bonus = None
             rate_label, crossing = '待配置', False
+            segments = []
             if bad_group and rate != 0:
                 rate = None
                 problems.append('本季度存在无效金额/时间/资格，累计待核对')
@@ -238,6 +239,8 @@ def calculate_sales(records, expressions=None):
                     high = execute(item, 'X', {**context, 'V': True, '累计超过季度目标': True}) if excess else Decimal(0)
                     if low is not None and high is not None:
                         segmented_bonus = inside * low + excess * high
+                        if crossing:
+                            segments = bonus_segments(inside, low, excess, high)
                         bonus = segmented_bonus
                         rate_label = f'{low * 100}% / {high * 100}%' if crossing else f'{rate * 100}%'
                     else:
@@ -268,6 +271,8 @@ def calculate_sales(records, expressions=None):
                                     'target': str(target) if target is not None else None, 'before': str(before) if before is not None and not bad_group else None,
                                     'inside_basis': str(inside) if inside is not None else None, 'excess_basis': str(excess) if excess is not None else None,
                                     'crossing': crossing, 'over_target': over_target,
+                                    'threshold': str(p['threshold']), 'include_ineligible': True,
+                                    'segments': segments if manual_rate is None and c.get('bonus') is None else [],
                                     'ordinary_bonus': str(basis * rate) if basis is not None and rate is not None else None,
                                     'segmented_bonus': str(segmented_bonus) if segmented_bonus is not None else None,
                                     'problems': list(dict.fromkeys(problems)), 'overrides': overrides, 'formula_errors': item['formula_errors'],
@@ -278,9 +283,8 @@ def calculate_sales(records, expressions=None):
     return [i['row'] for i in records]
 
 
-def sales_response(db, user, page, page_size, search, quarter, owner, expression_overrides=None, period_overrides=None, global_overrides=None):
+def sales_response(db, user, page, page_size, search, quarter, owner, expression_overrides=None, period_overrides=None, global_overrides=None, payment_sort='none', company='', is_paid='', is_refunded='', is_clawed=''):
     snapshot = commission_snapshot(db, user, category='sales', page_size=1000000)
-    selected = commission_snapshot(db, user, category='sales', page=page, page_size=page_size, search=search, quarter=quarter, owner=owner)
     settings = {s.key: s for s in db.scalars(select(SystemSetting))}
     records, rules = [], {}
     shared_members=defaultdict(set)
@@ -318,8 +322,10 @@ def sales_response(db, user, page, page_size, search, quarter, owner, expression
     # All rule structures are fixed; old free-expression drafts are retained but inactive.
     expressions = {key: spec['default'] for key, spec in SPECS.items()}
     calculated = {r['row_id']: r for r in calculate_sales(records, expressions)}
-    return {'rows': [with_display_note(calculated[r['row_id']]) for r in selected['rows']], 'total': selected['total'], 'options': selected['options'],
-            'pending_services': [s for s in selected['options']['projects'] if s != '团队VIP' and rules.get(s,{}).get('enabled') is None],
+    apply_clawbacks(calculated, settings)
+    return {**commission_page(snapshot, calculated, page, page_size, search, quarter, owner,
+                              payment_sort, company, is_paid, is_refunded, is_clawed),
+            'pending_services': [s for s in snapshot['options']['projects'] if s != '团队VIP' and rules.get(s,{}).get('enabled') is None],
             'can_edit': user.role in ('admin', 'superadmin'), 'can_edit_note': True, 'rules': rules, 'formulas': FORMULAS}
 
 

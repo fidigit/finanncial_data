@@ -21,7 +21,7 @@ from pydantic import BaseModel, Field, StrictBool, model_validator
 from sqlalchemy import Boolean, Integer, Numeric, String, Text, create_engine, delete, select, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 from backend.reference_data import query_reference
-from backend.commission_data import service_key, record_key, project_row, refund_key, with_display_note
+from backend.commission_data import StatusFilter, service_key, record_key, project_row, refund_key, with_display_note
 
 ROOT = Path(__file__).resolve().parent.parent
 DEMO = os.getenv('DEMO_MODE', 'true').lower() == 'true'
@@ -147,10 +147,15 @@ def initialize():
 @asynccontextmanager
 async def lifespan(app):
     initialize()
-    yield
+    from backend.source_sync import start_schedule
+    stop = start_schedule()
+    try:
+        yield
+    finally:
+        stop.set()
 
 
-app = FastAPI(title='商务数据分析 API', version='0.1.4', lifespan=lifespan, docs_url='/api/docs' if DEMO else None, redoc_url=None, openapi_url='/api/openapi.json' if DEMO else None)
+app = FastAPI(title='商务数据分析 API', version='0.1.7', lifespan=lifespan, docs_url='/api/docs' if DEMO else None, redoc_url=None, openapi_url='/api/openapi.json' if DEMO else None)
 
 
 @app.middleware('http')
@@ -393,17 +398,68 @@ def commission_snapshot(db, user, **filters):
         setting = db.get(SystemSetting, 'bd_categories')
         mapping = json.loads(setting.value) if setting else {}
         filters['allowed_owners'] = {name for name, kind in mapping.items() if kind == category}
-    return query_reference(allowed_owner=allowed_owner, **filters)
+    entries = db.scalars(select(SystemSetting.value).where(SystemSetting.key.startswith('refundledger:', autoescape=True)))
+    extra = [row for entry in entries for event in json.loads(entry) for row in event['rows']]
+    return query_reference(allowed_owner=allowed_owner, extra_rows=extra, **filters)
+
+
+@app.get('/api/commission-data/order')
+def commission_order(record: str = Query(pattern=r'^commission_record_[a-f0-9]{40}$'),
+                     user=Depends(current_user), db: Session = Depends(database)):
+    """Only join records that this account can see in the two commission tables."""
+    categories = db.get(SystemSetting, 'bd_categories')
+    mapping = json.loads(categories.value) if categories else {}
+    allowed = {name for name, kind in mapping.items() if kind in ('sales', 'market')}
+    rows = commission_snapshot(db, user, allowed_owners=allowed, page_size=1000000)['rows']
+    current = next((row for row in rows if record_key(row) == record), None)
+    if current is None:
+        raise HTTPException(404, '订单不存在、已更新或无查看权限')
+    number = current['values'].get('订单号', '').strip()
+    related = []
+    for raw in rows:
+        values = raw['values']
+        if raw is not current and (not number or values.get('订单号', '').strip() != number):
+            continue
+        owner = values.get('BD姓名', '').strip()
+        related.append({'current': raw is current, 'category': mapping[owner], 'owner': owner,
+                        'service': values.get('付费项目', ''), 'quarter': values.get('季度', ''),
+                        'paid_at': values.get('付费时间', ''), 'amount': values.get('订单金额', ''),
+                        'share': values.get('_share_amount') or None,
+                        'is_balance': '_balance_refunded' in values})
+    related.sort(key=lambda item: (item['paid_at'], item['service'], not item['current'], item['owner']))
+    ledger = db.get(SystemSetting, 'refundledger:' + refund_key(number)) if number else None
+    events = json.loads(ledger.value) if ledger else []
+    v = current['values']
+    if v.get('_refund_line'):
+        events = [{'date':v.get('_refund_at',''), 'amount':v.get('_refund_amount','')}]
+    return {'order_no': number, 'related': related,
+            'refunds': [{'date': e['date'], 'amount': e['amount']} for e in events]}
+
+
+def last_order_sync(db):
+    # The existing audit is written only after the MySQL snapshot was replaced successfully.
+    event = db.scalar(select(Audit).where(Audit.action.startswith('同步MySQL源表：'))
+                      .order_by(Audit.id.desc()).limit(1))
+    if not event:
+        return None
+    return {'date': event.action.split('：', 1)[1].split('，', 1)[0], 'at': event.created_at}
 
 
 @app.get('/api/commission-data')
-def commission_data(page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100), search: str = Query('', max_length=200), quarter: str = Query('', max_length=30), owner: str = Query('', max_length=100), category: Literal['', 'sales', 'market'] = '', user=Depends(current_user), db: Session = Depends(database)):
-    if category == 'sales':
+def commission_data(page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100),
+                    search: str = Query('', max_length=200), quarter: str = Query('', max_length=30),
+                    owner: str = Query('', max_length=100), category: Literal['', 'sales', 'market'] = '',
+                    payment_sort: Literal['none','desc','asc'] = 'none', company: str = '',
+                    user=Depends(current_user), db: Session = Depends(database),
+                    is_paid: StatusFilter = '', is_refunded: Literal['','normal','yes','no','pending'] = '', is_clawed: StatusFilter = ''):
+    if category:
         from backend.sales_formulas import sales_response
-        return sales_response(db, user, page, page_size, search, quarter, owner)
-    if category == 'market':
         from backend.market_formulas import market_response
-        return market_response(db, user, page, page_size, search, quarter, owner)
+        response = sales_response if category == 'sales' else market_response
+        result = response(db, user, page, page_size, search, quarter, owner, payment_sort=payment_sort,
+                          company=company, is_paid=is_paid, is_refunded=is_refunded, is_clawed=is_clawed)
+        result['last_sync'] = last_order_sync(db) if result['mysql_snapshot'] else None
+        return result
     snapshot = commission_snapshot(db, user, page=page, page_size=page_size, search=search, quarter=quarter, owner=owner, category=category)
     from backend.bonus_rules import shared_service_rule, GLOBAL_KEY, setting_payload, order_year, YEAR_PLAN_PREFIX
     settings = {s.key: s for s in db.scalars(select(SystemSetting))}

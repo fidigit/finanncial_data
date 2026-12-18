@@ -7,7 +7,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from backend.app import commission_snapshot
 from backend.bonus_config import all_settings, market_rates
 from backend.bonus_rules import order_year, shared_service_rule
-from backend.commission_data import project_row, record_key, refund_key, with_display_note
+from backend.commission_data import project_row, record_key, refund_key, bonus_segments, commission_page, apply_clawbacks
 from backend.sales_formulas import decimal, effective_target, global_parameters
 
 CENT = Decimal('0.01')
@@ -63,7 +63,7 @@ def calculate_market(group, threshold, rates):
         purchase = row['purchase_type']
         referral = trace['referral']
         before = cumulative
-        if direct and eligible is True and basis is not None and paid:
+        if direct and basis is not None and paid:
             cumulative += basis
         was_reached = reached
         reached = reached or (threshold is not None and cumulative >= threshold)
@@ -99,7 +99,8 @@ def calculate_market(group, threshold, rates):
                 bonus = money(raw_bonus)
                 rate = raw_bonus / basis
                 label = f'{percent(low)} / {percent(high)}'
-                trace.update(inside_basis=str(low_basis), excess_basis=str(high_basis), crossing=True)
+                trace.update(inside_basis=str(low_basis), excess_basis=str(high_basis), crossing=True,
+                             segments=bonus_segments(low_basis, low, high_basis, high))
             else:
                 rate = low
         else:
@@ -110,7 +111,7 @@ def calculate_market(group, threshold, rates):
         row.update(confirmed_rate=text_number(rate), bonus=text_number(bonus), rate_display=label)
 
 
-def market_response(db, user, page, page_size, search, quarter, owner):
+def market_response(db, user, page, page_size, search, quarter, owner, payment_sort='none', company='', is_paid='', is_refunded='', is_clawed=''):
     snapshot = commission_snapshot(db, user, category='market', page_size=1000000)
     all_rows = snapshot['rows']
     settings = all_settings(db)
@@ -146,13 +147,8 @@ def market_response(db, user, page, page_size, search, quarter, owner):
         calculated[row['row_id']] = row
     for (name, period), group in groups.items():
         calculate_market(group, decimal(effective_target(settings, name, period)), rates)
-    needle = search.strip().casefold()
-    selected = [raw for raw in all_rows
-                if (not quarter or raw['values'].get('季度') == quarter)
-                and (not owner or raw['values'].get('BD姓名') == owner)
-                and (not needle or any(needle in value.casefold() for value in raw['values'].values()))]
-    visible = selected[(page - 1) * page_size:page * page_size]
-    return {'rows': [with_display_note(calculated[raw['row_id']]) for raw in visible],
-            'total': len(selected), 'options': snapshot['options'],
+    apply_clawbacks(calculated, settings)
+    return {**commission_page(snapshot, calculated, page, page_size, search, quarter, owner,
+                              payment_sort, company, is_paid, is_refunded, is_clawed),
             'pending_services': [], 'rules': rules, 'can_edit': user.role in ('admin', 'superadmin'),
             'can_edit_note': True}

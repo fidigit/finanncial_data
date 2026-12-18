@@ -8,7 +8,7 @@ const widths: Record<string, number> = {
   '首购/续费': 54, '订单金额': 82, '是否计发提成': 64, '共享订单': 72,
   '分摊比例': 58, '奖金计算基数': 82, '市场渠道': 72, '转介绍': 76,
   '累计营收': 76, '适用提点（分段提点）': 80, '奖金': 82, '是否发放': 56,
-  '是否退款': 56, '备注': 126, '姓名': 60, '会议时间': 82, '会议类型': 82,
+  '订单状态': 60, '是否扣回': 56, '备注': 126, '姓名': 60, '会议时间': 82, '会议类型': 82,
   '会议举办地点': 120, '参会企业数': 62, '参会人数': 60, '好友通过率（≥90%）': 82,
   '六重报名数': 66, '意向线索企业数（≥5）': 88, '是否达标': 58, '会议奖金': 82,
   '特殊情况备注': 140, '会后联系': 125, '还否发放奖金': 66, '操作': 58,
@@ -53,8 +53,9 @@ export default function BonusTableView<T extends object>({ columns, pagination, 
   </section>;
 }
 
-export async function downloadBonus() {
-  const response = await fetch('/api/bonus-export/all', { credentials: 'same-origin' });
+export async function downloadBonus(quarter = '') {
+  const scope = quarter ? '?' + new URLSearchParams({ quarter }).toString() : '';
+  const response = await fetch('/api/bonus-export/all' + scope, { credentials: 'same-origin' });
   if (!response.ok) { const error = await response.json().catch(() => ({})); throw new Error(error.detail || '导出失败，请重新登录后重试'); }
   const disposition=response.headers.get('Content-Disposition')||'';
   const encoded=disposition.match(/filename\*=UTF-8''([^;]+)/i)?.[1];

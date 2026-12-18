@@ -16,22 +16,34 @@ def order(row_id, basis, *, purchase='续费', channel='直接营收', referral=
 
 
 def test_direct_renewal_crosses_threshold_and_keeps_high_rate():
-    initial = order(1, 60, purchase='首购')
-    excluded = order(2, 200, enabled=False)
+    initial = order(1, 40, purchase='首购')
+    excluded = order(2, 20, enabled=False)
     crossing = order(3, 80)
     adjustment = order(4, -60)
     last = order(5, 5)
     calculate_market([last, crossing, adjustment, initial, excluded], Decimal(100), RATES)
-    assert initial[1]['bonus'] == '6.00'
+    assert initial[1]['bonus'] == '4.00'
     assert excluded[1]['revenue_total'] == '60'
     assert excluded[1]['bonus'] == '0.00'
     assert crossing[1]['rate_display'] == '3% / 5%'
     assert crossing[1]['bonus'] == '3.20'
     assert crossing[1]['calculation']['inside_basis'] == '40'
     assert crossing[1]['calculation']['excess_basis'] == '40'
+    parts = crossing[1]['calculation']['segments']
+    assert [Decimal(part['amount']) for part in parts] == [Decimal('1.20'), Decimal('2.00')]
     assert last[1]['revenue_total'] == '85'
     assert last[1]['rate_display'] == '5%'
     assert last[1]['bonus'] == '0.25'
+
+
+def test_noncommissionable_direct_order_reaches_target():
+    first = order(1, '9422.56', purchase='首购')
+    vip = order(2, '594.00', purchase='首购', enabled=False)
+    renewal = order(3, '100.00')
+    calculate_market([renewal, vip, first], Decimal('10000'), RATES)
+    assert vip[1]['revenue_total'] == '10016.56'
+    assert vip[1]['bonus'] == '0.00'
+    assert renewal[1]['bonus'] == '5.00'
 
 
 def test_market_first_purchase_and_pending_rules():
@@ -125,8 +137,8 @@ def test_market_api_saves_quarter_threshold_and_exports_same_calculation(tmp_pat
     sheets, _ = read_workbook(response.content)
     assert sheets[0]['name'] == '奖金汇总表'
     exported = sheets[1]['matrix'][1]
-    assert exported[14] == row['rate_display']
-    assert exported[15] == Decimal(row['bonus'])
+    assert exported[15] == row['rate_display']
+    assert exported[16] == Decimal(row['bonus'])
     rates_path = '/api/bonus-config/market-rates'
     rates = client.get(rates_path).json()
     saved_rates = client.put(rates_path, json={'version': rates['version'], **rates['parameters'], 'renewal_high': '7'})

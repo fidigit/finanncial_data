@@ -2,6 +2,71 @@
 import hashlib
 import json
 from datetime import datetime
+from typing import Literal
+
+from backend.reference_data import charge_system_id, payment_company, team_labels, sort_payment_groups
+
+StatusFilter = Literal['', 'yes', 'no', 'pending']
+
+
+def claw_key(values):
+    from scripts.sync_commission import identity
+    if not values.get('订单号'):
+        return ''
+    try:
+        fields = identity(values) + (values.get('_refund_line') or '1',)
+    except ArithmeticError:
+        return ''
+    return 'claw:' + hashlib.sha256(json.dumps(fields).encode()).hexdigest()
+
+
+def apply_clawbacks(calculated, settings):
+    from collections import Counter
+    counts = Counter(row['claw_key'] for row in calculated.values() if row['is_refunded'])
+    for row in calculated.values():
+        refund = bool(row['is_refunded'])
+        row['order_status'] = '退款' if refund else '正常'
+        key = row['claw_key']
+        row['can_claw'] = bool(refund and key and counts[key] == 1)
+        saved = settings.get(key) if row['can_claw'] else None
+        row['claw_version'] = saved.version if saved else 0
+        row['is_clawed'] = json.loads(saved.value)['is_clawed'] if saved else None
+        row['original_bonus'] = row['bonus']
+        if row['is_clawed']:
+            row['bonus'] = '0.00'
+
+
+def commission_page(snapshot, calculated, page, page_size, search, quarter, owner,
+                    payment_sort, company, is_paid, is_refunded, is_clawed):
+    """Filter the final, permission-scoped rows without changing quarterly totals."""
+    needle = search.strip().casefold()
+    flags = {'yes': True, 'no': False, 'pending': None}
+    selected = []
+    for raw in snapshot['rows']:
+        values = raw['values']
+        row = calculated[raw['row_id']]
+        if ((quarter and row['quarter'] != quarter) or (owner and row['owner'] != owner)
+                or (company and payment_company(values) != company)
+                or (is_paid and row['is_paid'] is not flags[is_paid])
+                or (is_refunded == 'normal' and row['is_refunded'] is True)
+                or (is_refunded and is_refunded != 'normal' and row['is_refunded'] is not flags[is_refunded])
+                or (is_clawed and row['is_clawed'] is not flags[is_clawed])
+                or (needle and needle not in row['company'].casefold() and not any(needle in value.casefold() for value in values.values()))):
+            continue
+        selected.append(raw)
+    sort_payment_groups(selected, payment_sort)
+    visible = selected[(page - 1) * page_size:page * page_size]
+    return {'rows': [with_display_note(calculated[raw['row_id']]) for raw in visible],
+            'total': len(selected), 'options': snapshot['options'],
+            'source_dates': {k:snapshot['rows'][0]['values'].get(k) for k in ('_order_dt','_refund_dt')} if snapshot['rows'] else {},
+            'snapshot_updated_at': snapshot.get('snapshot_updated_at'),
+            'mysql_snapshot': snapshot.get('source_name') == 'mysql-buss-reference.csv'}
+
+
+def bonus_segments(inside, low, excess, high):
+    # Keep unrounded contributions. Rounding each part before summing can lose a cent.
+    return [{'basis': str(basis), 'rate': str(rate), 'amount': str(basis * rate)}
+            for basis, rate in ((inside, low), (excess, high))]
 
 
 def service_key(service):
@@ -35,8 +100,12 @@ def project_row(row, rule=None, confirmation=None, refunded=False):
     return {
         'row_id': row['row_id'], 'record_key': record_key(row), 'order_no': values.get('订单号', ''),
         'quarter': values.get('季度', ''), 'owner': values.get('BD姓名', ''),
-        'company': values.get('付款户名', '') if '_source_id' in values else values.get('付款户名', '').strip() or values.get('业务id信息', ''),
-        'paid_date': paid_date, 'service': values.get('付费项目', ''),
+        'company': payment_company(values), 'charge_sys_id': charge_system_id(values),
+        'teams': team_labels(values) if not values.get('付款户名', '').strip() and not charge_system_id(values) else [],
+        'paid_date': paid_date, 'paid_at': values.get('付费时间', ''), 'service': values.get('付费项目', ''),
+        'is_balance': '_balance_refunded' in values, 'claw_key': claw_key(values),
+        'refund_at': values.get('_refund_at',''), 'refund_amount': values.get('_refund_amount',''),
+        'order_dt': values.get('_order_dt',''), 'refund_dt': values.get('_refund_dt',''),
         'purchase_type': values.get('首购/续费', ''), 'order_amount': values.get('订单金额', ''),
         'enabled': enabled, 'rule_enabled': rule.get('enabled') if rule else None,
         'rule_note': rule.get('note', '') if rule else '', 'rule_issue': rule.get('issue', '') if rule else '',
@@ -46,8 +115,8 @@ def project_row(row, rule=None, confirmation=None, refunded=False):
         'market_pending': '市场同事推荐' in source and not confirmed.get('market_bd'),
         'referral': referral, 'revenue_total': None, 'tier_rate': None,
         'confirmed_rate': confirmed.get('confirmed_rate'), 'bonus': confirmed.get('bonus'),
-        'is_paid': confirmed.get('is_paid'), 'is_refunded': True if refunded else confirmed.get('is_refunded'),
-        'note': confirmed.get('note', ''), 'source_bonus': values.get('奖金金额', ''),
+        'is_paid': confirmed.get('is_paid'), 'is_refunded': (values['_balance_refunded'] == '是' if '_balance_refunded' in values else True if refunded or values.get('_refund_line') else confirmed.get('is_refunded')),
+        'note': confirmed.get('note') or ('部分退款余额' if '_balance_refunded' in values else ''), 'source_bonus': values.get('奖金金额', ''),
         'version': confirmed.get('version', 0), 'confirmation': confirmed,
     }
 

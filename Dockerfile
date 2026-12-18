@@ -12,6 +12,7 @@ WORKDIR /app
 COPY backend/requirements.txt ./backend/requirements.txt
 RUN pip install --no-cache-dir -r backend/requirements.txt && useradd -m -u 10001 appuser
 COPY backend ./backend
+COPY scripts/import_buss_snapshot.py scripts/sync_commission.py ./scripts/
 COPY --from=frontend /build/dist ./dist
 RUN mkdir -p /app/data && chown -R appuser:appuser /app
 USER appuser

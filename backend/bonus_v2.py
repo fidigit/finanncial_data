@@ -17,7 +17,7 @@ from sqlalchemy.exc import IntegrityError
 from backend.app import (app, database, current_user, admin, User, SystemSetting,
                          audit, query_reference)
 
-COMMISSION_FIELDS = [('quarter','季度'),('owner','BD姓名'),('company','付款公司'),('paid_date','付款时间'),('service','所购服务'),('purchase_type','首购/续费'),('order_amount','订单金额'),('enabled','是否计发提成'),('shared_bd','共享订单'),('allocation_ratio','分摊比例'),('bonus_basis','奖金计算基数'),('market_bd','市场渠道'),('referral','转介绍'),('revenue_total','累计营收'),('confirmed_rate','适用提点（分段提点）'),('bonus','奖金'),('is_paid','是否发放'),('is_refunded','是否退款'),('note','备注')]
+COMMISSION_FIELDS = [('quarter','季度'),('owner','BD姓名'),('company','付款公司'),('paid_date','付款时间'),('service','所购服务'),('purchase_type','首购/续费'),('order_amount','订单金额'),('order_status','订单状态'),('enabled','是否计发提成'),('shared_bd','共享订单'),('allocation_ratio','分摊比例'),('bonus_basis','奖金计算基数'),('market_bd','市场渠道'),('referral','转介绍'),('revenue_total','累计营收'),('confirmed_rate','适用提点（分段提点）'),('bonus','奖金'),('is_paid','是否发放'),('is_clawed','是否扣回'),('note','备注')]
 MEETING_FIELDS = [
     ('employee_no', '工号'), ('owner', '姓名'), ('meeting_date', '会议时间'),
     ('meeting_type', '会议类型'), ('location', '会议举办地点'), ('companies', '参会企业数（≥30）'),

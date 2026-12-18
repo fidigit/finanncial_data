@@ -3,7 +3,7 @@ export type RuleParameter = { key: string; label: string; sample: number | boole
 export const RULE_PARAMETERS: Record<string, RuleParameter[]> = {
   S: [{ key:'vip_minimum', label:'团队VIP金额下限（元）', sample:1680, kind:'amount' }],
   J: [], K: [],
-  T: [{ key:'include_ineligible', label:'累计口径', sample:true, kind:'boolean' }],
+  T: [],
   X: [
     { key:'threshold', label:'同BD季度奖金计算基数合计门槛（元）', sample:30000, kind:'amount' },
     { key:'renewal_rate', label:'续费提点（%）', sample:3, kind:'rate' },
@@ -47,14 +47,13 @@ const basisExplanation = <>
 function eligibilityExplanation(minimum:unknown) {
   return <p>先判定计提资格：团队VIP订单金额≥{showValue(minimum)}元为“是”，低于为“否”；其他服务按名称查询【付款年份对应的奖金方案】的“是否计入提成范围”。查不到或异常为Check／待配置；单笔人工确认优先。</p>;
 }
-function cumulativeExplanation(minimum:unknown) {
+function cumulativeExplanation() {
   return <>
     <p>同一BD、同一季度，按完整付款时间从早到晚排列；时间相同时按来源行号排列。</p>
     <div className="sales-fixed-equation">截至本单累计营收 ＝ 前面各笔及本笔“计入金额”之和。</div>
     <p>每笔计入金额：有拆分则用订单金额×本人分摊金额÷订单分摊总金额，并逐笔四舍五入到2位；无共享且无拆分则取订单金额并保留2位；人工确认比例、基数优先。</p>
-    <p>选择“包含不计提订单”：上述基数全部累计。选择“仅计提订单”：先按下述资格规则判断，只累计结果为“是”的订单。</p>
-    {eligibilityExplanation(minimum)}
-    <p>源头金额、时间或当前口径所需资格未确认时，保留待核对。先计算完整季度，再筛选、分页，搜索不会改变累计值。</p>
+    <p>不计提和扣回奖金均不影响累计营收。</p>
+    <p>源头金额或时间未确认时，保留待核对。先计算完整季度，再筛选、分页，搜索不会改变累计值。</p>
   </>;
 }
 
@@ -87,9 +86,7 @@ export function SalesFixedRuleContent({ column, inputs, draft, onChange, disable
     ]} />
   </div>;
   if(column==='T') return <div className="sales-fixed-rule" aria-label="累计营收完整计算规则">
-    {cumulativeExplanation(inputs?.period.vip_minimum)}
-    {field('include_ineligible')}
-    <p className="subtext">只开放已有的累计口径选项，人员范围、季度范围、排序、分摊及逐笔取整规则固定。</p>
+    {cumulativeExplanation()}
   </div>;
   return <div className="sales-fixed-rule" aria-label="适用提点完整计算规则">
     <strong>① 计提资格与起提门槛</strong>
@@ -97,7 +94,7 @@ export function SalesFixedRuleContent({ column, inputs, draft, onChange, disable
     <p>资格为“否” → 提点0%；资格未知 → 待配置。</p>
     <p>同BD本季度所有计入基数合计低于下方门槛 → 提点0%；达到门槛后再判断购买性质和渠道。</p>
     {field('threshold')}
-    <p>季度合计的每笔基数＝订单金额×按订单号、BD查得的拆分比例，并逐笔保留2位；无拆分时取订单金额。是否包含不计提订单，沿用“累计营收”中的口径设置。</p>
+    <p>季度合计的每笔基数＝订单金额×按订单号、BD查得的拆分比例，并逐笔保留2位；无拆分时取订单金额。季度合计包含不计提订单。</p>
     <strong>② 续费</strong><p>续费忽略市场及转介绍渠道，目标内3%、超额5%，跨目标时分别计奖。</p>{field('renewal_rate')}{field('renewal_excess')}
     <strong>③ 首购／新客：先确定渠道</strong>
     <p>转介绍渠道按目标内5%、超额10%；市场渠道按8%、13%；两者为空时按10%、15%。</p>

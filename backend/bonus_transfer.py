@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session
 
 from backend.app import app, database, current_user, SystemSetting, audit, admin, commission_data, commission_snapshot
 from backend.bonus_v2 import COMMISSION_FIELDS, MEETING_FIELDS, meeting_rows, named_workbook_bytes, save_setting
-from backend.commission_data import refund_key
+from backend.commission_data import refund_key, record_key
 from backend.bonus_config import all_settings, target_rows
 from backend.bonus_summary import (
     SUMMARY_NAME, add_summary_styles, build_summary, meeting_quarter, style_summary_sheet,
@@ -72,7 +72,7 @@ def literal_text(node):
     return ''.join(t.text or '' for child in node for t in ([child] if child.tag=='{'+MAIN+'}t' else child.findall('m:t',NS) if child.tag=='{'+MAIN+'}r' else []))
 
 
-def read_workbook(content, *, max_columns=20):
+def read_workbook(content, *, max_columns=21):
     if len(content)>LIMIT:
         raise HTTPException(413,'工作簿不能超过10MB')
     try:
@@ -213,13 +213,14 @@ def protected_workbook(worksheets,meta):
                     for col, (key, _) in enumerate(fields, 1):
                         width = 48 if key in ('note', 'action_note', 'follow_up') else 42 if key == 'order_no' else 18
                         ET.SubElement(columns, '{'+MAIN+'}col', {'min':str(col),'max':str(col),'width':str(width),
-                            'customWidth':'1','style':'2' if col == editable else '1'})
+                            'customWidth':'1','style':'2' if col == editable or (key == 'is_clawed') else '1'})
                     root.insert(list(root).index(data),columns)
                     for r,row in enumerate(data,1):
                         row.set('r',str(r))
                         for col,cell in enumerate(row,1):
                             cell.set('r',chr(64+col)+str(r))
-                            cell.set('s','3' if r==1 else '2' if col == editable else '1')
+                            claw_cell = fields[col-1][0]=='is_clawed'
+                            cell.set('s','3' if r==1 else '2' if col == editable or claw_cell else '1')
                             if cell.get('t')=='n':
                                 value=cell.find('m:v',NS)
                                 value.text=format(Decimal(value.text),'.15g')
@@ -232,6 +233,10 @@ def protected_workbook(worksheets,meta):
                     rules=ET.SubElement(root,'{'+MAIN+'}dataValidations',{'count':'1'})
                     validation=ET.SubElement(rules,'{'+MAIN+'}dataValidation',{'type':'list','allowBlank':'0','showErrorMessage':'1','errorStyle':'stop','errorTitle':'状态值不正确','error':'只能选择：是、否、待确认','sqref':f'{chr(64+editable)}2:{chr(64+editable)}{max(2,len(data))}'})
                     ET.SubElement(validation,'{'+MAIN+'}formula1').text='"是,否,待确认"'
+                    if kind in ('sales','market'):
+                        rules.set('count','2')
+                        val=ET.SubElement(rules,tag('dataValidation'),{'type':'list','allowBlank':'0','showErrorMessage':'1','errorStyle':'stop','sqref':f'S2:S{max(2,len(data))}'})
+                        ET.SubElement(val,tag('formula1')).text='"是,否"'
                 raw=ET.tostring(root,encoding='utf-8',xml_declaration=True)
             elif name=='xl/workbook.xml':
                 root=parse_xml(raw)
@@ -300,7 +305,9 @@ def workbook_snapshots(worksheets, content):
                 'version': row['version'], 'owner': row['owner'],
                 'quarter': meeting_quarter(row['meeting_date']) if kind == 'meetings' else row['quarter'],
                 'order_no': row['meeting_date'] if kind == 'meetings' else row['order_no'],
-                'is_paid': row['is_paid'], 'values': [canonical(value) for value in values],
+                'is_paid': row['is_paid'], 'claw_key':row.get('claw_key'), 'can_claw':row.get('can_claw'),
+                'claw_version':row.get('claw_version'), 'is_clawed':row.get('is_clawed'), 'service':row.get('service'),
+                'values': [canonical(value) for value in values],
             } for row, values in zip(records, matrix[1:], strict=True)],
         })
     return snapshots
@@ -332,7 +339,7 @@ def export_bonus(kind: Literal['all', 'sales', 'market', 'meetings'], search: st
         snapshots = workbook_snapshots(worksheets, content)
         filename = f'奖金明细_{suffix}.xlsx'
         latest = db.get(SystemSetting, latest_key(user))
-        payload = {**meta, 'filename': filename, 'consumed': False, 'sheets': snapshots}
+        payload = {**meta, 'quarter': quarter, 'filename': filename, 'consumed': False, 'sheets': snapshots}
         try:
             save_setting(db, COUNTER_KEY, json.dumps({'second': second, 'n': number}), sequence.version if sequence else 0)
             save_setting(db, latest_key(user), json.dumps(payload, ensure_ascii=False), latest.version if latest else 0)
@@ -349,6 +356,11 @@ def export_bonus(kind: Literal['all', 'sales', 'market', 'meetings'], search: st
 
 
 def validate_import(kind, filename, content, user, db):
+    claw = kind == 'claw'
+    if claw and user.role not in ('admin','superadmin'):
+        raise HTTPException(403,'仅管理员可以导入扣回奖金')
+    if claw:
+        kind='all'
     require_kind(kind)
     latest = db.get(SystemSetting, latest_key(user), populate_existing=True)
     if not latest:
@@ -366,7 +378,9 @@ def validate_import(kind, filename, content, user, db):
         raise HTTPException(409, '文件内部版本标识不匹配')
     if len(sheets) != len(expected['sheets']) or {s['name'] for s in sheets} != {s['name'] for s in expected['sheets']}:
         raise HTTPException(422, '工作表名称或数量已变化，请保留原导出结构')
-    worksheets = list(group_worksheets(bonus_rows(db, user)))
+    # Use the server-side export scope even if the user has switched filters.
+    quarter = expected.get('quarter', '')
+    worksheets = list(group_worksheets(bonus_rows(db, user, quarter=quarter)))
     current = workbook_snapshots(worksheets, protected_workbook(worksheets, {}))
     current_by_key = {(sheet['kind'], row['key']): row for sheet in current for row in sheet['rows']}
     supplied = {sheet['name']: sheet['matrix'] for sheet in sheets}
@@ -386,21 +400,115 @@ def validate_import(kind, filename, content, user, db):
             location = f'{sheet["name"]}第{ordinal}行'
             if not row or row['version'] != snapshot['version']:
                 raise HTTPException(409, f'{location}已变化或超出权限，请重新导出')
+            if width != len(row['values']):
+                raise HTTPException(409,'工作簿版本已升级，请重新导出')
+            if sheet['kind'] != 'meetings' and (row['claw_version'] != snapshot.get('claw_version') or row['claw_key'] != snapshot.get('claw_key')):
+                raise HTTPException(409,f'{location}扣回记录已变化，请重新导出')
             for col in range(width):
-                if col == editable:
+                if col == editable and not claw:
+                    continue
+                if sheet['kind'] != 'meetings' and col == 18:
+                    if canonical(values[col]) != snapshot['values'][col]:
+                        if user.role not in ('admin','superadmin'):
+                            raise HTTPException(403, f'{location}仅管理员可以修改是否扣回，请还原该列后再上传')
+                        if not row['can_claw'] or not snapshot['can_claw']:
+                            raise HTTPException(422,f'{location}仅可处理唯一匹配的退款明细')
+                        if values[col] not in ('是','否'):
+                            raise HTTPException(422,f'{location}是否扣回只允许是或否')
+                        changes.append({'sheet':sheet['name'],'key':row['claw_key'],'version':row['claw_version'],
+                            'owner':row['owner'],'quarter':row['quarter'],'order_no':row['order_no'],'service':row['service'],
+                            'before':{'is_clawed':row['is_clawed']},'after':{'is_clawed':values[col]=='是'}})
                     continue
                 if canonical(values[col]) != snapshot['values'][col]:
                     raise HTTPException(422, f'{location}{chr(65 + col)}列为只读，不能修改')
                 if row['values'][col] != snapshot['values'][col]:
                     raise HTTPException(409, f'{location}源数据或公式结果已更新，请重新导出')
+            if claw: continue
             value = values[editable]
             if not isinstance(value, str) or value not in TRI:
                 raise HTTPException(422, f'{location}发放状态只能是：是、否、待确认，不可留空')
             if TRI[value] != row['is_paid']:
                 changes.append({key: snapshot[key] for key in ('key', 'version', 'owner', 'quarter', 'order_no')} | {
-                    'sheet': sheet['name'], 'before': {'is_paid': row['is_paid']}, 'after': {'is_paid': TRI[value]},
+                    'sheet': sheet['name'], 'service':row.get('service'), 'before': {'is_paid': row['is_paid']}, 'after': {'is_paid': TRI[value]},
                 })
     return latest, expected, changes
+
+
+def refund_money(value):
+    try:
+        number = Decimal(str(value).strip().replace(',', ''))
+        if not number.is_finite() or number <= 0 or number != number.quantize(Decimal('.01')):
+            raise ValueError
+        return number
+    except (InvalidOperation, ValueError):
+        raise HTTPException(422, '退款或原单金额必须是大于零、最多两位小数的数值')
+
+
+def collect_refund(orders, row):
+    order = str(row.get('订单号') or '').strip()
+    if not order:
+        return
+    events = orders.setdefault(order, set())
+    if '订单金额' not in row:
+        return  # Legacy order-number-only imports mark the original.
+    amount = refund_money(row['订单金额'])
+    raw = str(row.get('退款时间') or '').strip().replace('/', '-')
+    try:
+        if raw and re.fullmatch(r'[0-9]+(?:[.][0-9]+)?', raw):
+            date = datetime(1899, 12, 30) + timedelta(seconds=round(float(raw)*86400))
+        elif raw:
+            fmt = '%Y-%m-%d' if ' ' not in raw else '%Y-%m-%d %H:%M:%S' if raw.count(':') == 2 else '%Y-%m-%d %H:%M'
+            date = datetime.strptime(raw, fmt)
+        else:
+            date = None
+    except (StopIteration, ValueError, OverflowError):
+        raise HTTPException(422, f'{order} 的退款时间无法识别')
+    events.add((date.isoformat(sep=' ') if date else '', amount))
+
+
+def apply_refund_events(db, order, events, originals):
+    key = 'refundledger:' + refund_key(order)
+    saved = db.get(SystemSetting, key)
+    ledger = json.loads(saved.value) if saved else []
+    previous = {(e['date'], Decimal(e['amount'])) for e in ledger}
+    pending = sorted(events - previous)
+    if not pending:
+        return
+    amounts = {refund_money(r['values']['订单金额']) for r in originals}
+    if len(amounts) != 1 or len({r['values'].get('付费项目') for r in originals}) != 1:
+        raise HTTPException(422, f'{order} 包含多个商品或金额，无法唯一确定退款基数')
+    total = amounts.pop()
+    remaining = total - sum(Decimal(e['amount']) for e in ledger)
+    for date, amount in pending:
+        if ledger and date <= ledger[-1]['date']:
+            raise HTTPException(422, f'{order} 的退款时间顺序冲突，请核对退款记录')
+        remaining -= amount
+        if remaining < 0:
+            raise HTTPException(422, f'{order} 的累计退款超过原单金额')
+        if remaining and not date:
+            raise HTTPException(422, f'{order} 部分退款需要填写退款时间')
+        if ledger:
+            for row in ledger[-1]['rows']:
+                row['values']['_balance_refunded'] = '是'
+        rows = []
+        if remaining:
+            dt = datetime.fromisoformat(date)
+            for original in originals:
+                values = original['values'].copy()
+                source = record_key(original) + ':' + date
+                identity = refund_key(source)
+                if values.get('_share_amount'):
+                    share = Decimal(values['_share_amount']) * remaining / total
+                    values['_share_amount'] = format(share, 'f')
+                elif not values.get('_source_id'):
+                    if len(originals) != 1:
+                        raise HTTPException(422, f'{order} 的共享明细缺少分摊金额')
+                    values['_share_amount'] = str(remaining)
+                values.update(_source_id='refund:'+identity, _balance_refunded='否',
+                              订单金额=str(remaining), 付费时间=date, 季度=f'{dt.year}Q{(dt.month-1)//3+1}')
+                rows.append({'row_id': -int(identity[-13:],16), 'values':values})
+        ledger.append({'date':date,'amount':str(amount),'rows':rows})
+    save_setting(db,key,json.dumps(ledger,ensure_ascii=False),saved.version if saved else 0)
 
 
 def parse_refund_csv(content):
@@ -412,7 +520,9 @@ def parse_refund_csv(content):
         reader = csv.DictReader(io.StringIO(text, newline=''))
         if not reader.fieldnames or reader.fieldnames.count('订单号') != 1:
             raise HTTPException(422, '退款 CSV 缺少唯一的「订单号」列')
-        orders = {str(row.get('订单号') or '').strip() for row in reader} - {''}
+        orders = {}
+        for row in reader:
+            collect_refund(orders, row)
     except (UnicodeError, csv.Error) as exc:
         raise HTTPException(422, '无法读取退款 CSV') from exc
     if not orders:
@@ -424,7 +534,7 @@ def parse_refund_xlsx(content):
     sheets, metadata = read_workbook(content, max_columns=128)
     if metadata is not None:
         raise HTTPException(422, '请上传退款订单明细，奖金发放工作簿请从发放入口回传')
-    orders = set()
+    orders = {}
     found_header = False
     for sheet in sheets:
         matrix = sheet['matrix']
@@ -444,7 +554,7 @@ def parse_refund_xlsx(content):
                     value = str(int(value))
                 value = str(value).strip()
                 if value:
-                    orders.add(value)
+                    collect_refund(orders, {**dict(zip(names, row)), '订单号': value})
             break
     if not found_header or not orders:
         raise HTTPException(422, '退款 XLSX 缺少「订单号」列或没有有效订单号')
@@ -458,10 +568,16 @@ async def import_refunds(filename: str, request: Request, user=Depends(admin), d
     if suffix not in parsers:
         raise HTTPException(422, '请选择退款订单 CSV 或 XLSX 文件')
     orders = parsers[suffix](await request_file(request, '退款文件'))
+    originals = {}
     matched = set()
     totals = {}
     for kind in ('sales', 'market'):
         rows = commission_snapshot(db, user, page_size=1000000, category=kind)['rows']
+        rows = [row for row in rows if '_balance_refunded' not in row['values']]
+        for row in rows:
+            number = row['values'].get('订单号','').strip()
+            if number in orders:
+                originals.setdefault(number, []).append(row)
         hits = [row['values'].get('订单号', '').strip() for row in rows
                 if row['values'].get('订单号', '').strip() in orders]
         totals[kind] = len(hits)
@@ -469,6 +585,7 @@ async def import_refunds(filename: str, request: Request, user=Depends(admin), d
     saved = set(db.scalars(select(SystemSetting.key).where(SystemSetting.key.like('bonus_refund_%'))))
     added = 0
     for order in sorted(matched):
+        apply_refund_events(db, order, orders[order], originals[order])
         key = refund_key(order)
         if key in saved:
             continue
@@ -517,6 +634,9 @@ async def commit_bonus_import(kind:str,filename:str,request:Request,user=Depends
     for row in changes:
         previous=db.get(SystemSetting,row['key'])
         payload=json.loads(previous.value) if previous else {}
+        if 'is_clawed' in row['after']:
+            payload.update(order_no=row['order_no'],owner=row['owner'],service=row['service'],quarter=row['quarter'],
+                           actor=user.username,decision_version=expected['suffix'],decided_at=datetime.now(timezone.utc).isoformat())
         save_setting(db,row['key'],json.dumps({**payload,**row['after']},ensure_ascii=False),row['version'])
     audit(db,user.username,f'导入{kind}奖金状态：版本{expected["suffix"]}；{len(changes)}行变化')
     db.commit()
