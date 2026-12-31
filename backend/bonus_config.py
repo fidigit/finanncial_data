@@ -16,12 +16,11 @@ from backend.bonus_v2 import save_setting
 
 Quarter = Annotated[str, Field(pattern=r'^20\d{2}Q[1-4]$')]
 Year = Annotated[int, Field(ge=2000, le=2099)]
-COMMON_FIELDS = ['vip_minimum','threshold','renewal_rate','renewal_excess','self_rate','self_excess','market_rate','market_excess','partner_rate','partner_excess']
+COMMON_FIELDS = ['vip_minimum','threshold','self_rate','self_excess','market_rate','market_excess','partner_rate','partner_excess']
 
 MARKET_RATES_KEY = 'bonus_market_parameters'
 MARKET_DEFAULTS = {
     'direct_referral': '5', 'direct_no_referral': '10', 'indirect_first': '2',
-    'renewal_low': '3', 'renewal_high': '5',
 }
 
 
@@ -38,7 +37,8 @@ def all_settings(db):
 
 
 def market_rates(settings):
-    return {**MARKET_DEFAULTS, **setting_payload(settings, MARKET_RATES_KEY)}
+    saved = setting_payload(settings, MARKET_RATES_KEY)
+    return {key: saved.get(key, default) for key, default in MARKET_DEFAULTS.items()}
 
 
 Rate = Annotated[Decimal, Field(ge=0, le=100, max_digits=7, decimal_places=4)]
@@ -48,8 +48,6 @@ class MarketRateUpdate(VersionBody):
     direct_referral: Rate
     direct_no_referral: Rate
     indirect_first: Rate
-    renewal_low: Rate
-    renewal_high: Rate
 
 
 @app.get('/api/bonus-config/market-rates')

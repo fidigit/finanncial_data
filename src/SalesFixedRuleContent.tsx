@@ -6,14 +6,12 @@ export const RULE_PARAMETERS: Record<string, RuleParameter[]> = {
   T: [],
   X: [
     { key:'threshold', label:'同BD季度奖金计算基数合计门槛（元）', sample:30000, kind:'amount' },
-    { key:'renewal_rate', label:'续费提点（%）', sample:3, kind:'rate' },
-    { key:'renewal_excess', label:'续费超额提点（%）', sample:5, kind:'rate' },
     { key:'self_rate', label:'自拓目标内提点（%）', sample:10, kind:'rate' },
     { key:'self_excess', label:'自拓超额提点（%）', sample:15, kind:'rate' },
     { key:'market_rate', label:'市场推荐目标内提点（%）', sample:8, kind:'rate' },
     { key:'market_excess', label:'市场推荐超额提点（%）', sample:13, kind:'rate' },
     { key:'partner_rate', label:'协会/合伙人目标内提点（%）', sample:5, kind:'rate' },
-    { key:'partner_excess', label:'转介绍超额提点（%）', sample:10, kind:'rate' },
+    { key:'partner_excess', label:'协会/合伙人超额提点（%）', sample:8, kind:'rate' },
   ],
 };
 export type RuleDraft = Record<string, number | boolean | null>;
@@ -49,7 +47,7 @@ function eligibilityExplanation(minimum:unknown) {
 }
 function cumulativeExplanation() {
   return <>
-    <p>同一BD、同一季度，按完整付款时间从早到晚排列；时间相同时按来源行号排列。</p>
+    <p>同一BD、同一季度，按完整付款时间从早到晚排列；同一时间先按订单号排序，同单首购在续费前，最后按来源行号排序。</p>
     <div className="sales-fixed-equation">截至本单累计营收 ＝ 前面各笔及本笔“计入金额”之和。</div>
     <p>每笔计入金额：有拆分则用订单金额×本人分摊金额÷订单分摊总金额，并逐笔四舍五入到2位；无共享且无拆分则取订单金额并保留2位；人工确认比例、基数优先。</p>
     <p>不计提和扣回奖金均不影响累计营收。</p>
@@ -92,12 +90,12 @@ export function SalesFixedRuleContent({ column, inputs, draft, onChange, disable
     <strong>① 计提资格与起提门槛</strong>
     {eligibilityExplanation(inputs?.period.vip_minimum)}
     <p>资格为“否” → 提点0%；资格未知 → 待配置。</p>
-    <p>同BD本季度所有计入基数合计低于下方门槛 → 提点0%；达到门槛后再判断购买性质和渠道。</p>
+    <p>同BD本季度所有计入基数合计不超过下方门槛时提点为 0%，超过后按全季订单计算。</p>
     {field('threshold')}
     <p>季度合计的每笔基数＝订单金额×按订单号、BD查得的拆分比例，并逐笔保留2位；无拆分时取订单金额。季度合计包含不计提订单。</p>
-    <strong>② 续费</strong><p>续费忽略市场及转介绍渠道，目标内3%、超额5%，跨目标时分别计奖。</p>{field('renewal_rate')}{field('renewal_excess')}
+    <strong>② 续费</strong><p>续费固定 3%，不按渠道或达标进度升档。</p>
     <strong>③ 首购／新客：先确定渠道</strong>
-    <p>转介绍渠道按目标内5%、超额10%；市场渠道按8%、13%；两者为空时按10%、15%。</p>
+    <p>市场姓名与本人相同算自拓，其他有效姓名优先算市场推荐。没有市场姓名时，仅订单来源为“协会推荐”或“合伙人推荐”算转介绍，客户推荐按自拓。</p>
     <strong>④ 查询季度目标，再比较累计金额</strong>
     <p>按BD姓名和季度从【奖金汇总表】读取直接营收目标；未配置目标时保留待配置。当前目标：<b>{showValue(calc?.target)}</b>元。</p>
     <p>累计金额按同BD、同季度付款顺序，将订单金额×拆分比例逐笔保留2位后合计。累计金额≤目标取目标内提点，严格超过目标取超额提点。</p>
@@ -107,7 +105,7 @@ export function SalesFixedRuleContent({ column, inputs, draft, onChange, disable
       <tr><th>协会／合伙人</th><td>{field('partner_rate',true)}</td><td>{field('partner_excess',true)}</td></tr>
     </tbody></table>
     <strong>⑤ 跨目标订单分两段</strong>
-    <div className="sales-fixed-equation">目标内金额＝本单基数与“目标－（截至本单累计－本单基数）”非负部分的较小值；超额金额＝本单基数－目标内金额。</div>
-    <p>两部分均大于0时显示两段提点，奖金分别计算后相加。同BD同季度一旦达到目标，后续订单按其类型使用高档提点。续费同样分段。</p>
+    <div className="sales-fixed-equation">目标内金额＝本单基数与“目标－（截至本单累计－本单基数）”非负部分的较小值；超额金额＝封顶后可计奖基数－目标内金额。</div>
+    <p>首购跨目标时分段计算，超过目标 300% 的部分不再计奖。单笔同季度退款奖金归零，跨季度退款保留原奖金，人工扣回除外。</p>
   </div>;
 }

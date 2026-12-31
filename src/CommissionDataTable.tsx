@@ -13,10 +13,10 @@ export type RecordRow = {
   market_recommended?: boolean | null; rate_display?: string; calculation?: {
     problems: string[]; overrides: string[]; channel?: string; referral?: boolean;
     target?: string | null; before?: string; crossing?: boolean; inside_basis?: string; excess_basis?: string;
-    threshold?: string; quarter_total?: string | null; include_ineligible?: boolean;
+    payable_basis?: string | null; threshold?: string; quarter_total?: string | null; include_ineligible?: boolean;
     segments?: { basis: string; rate: string; amount: string }[];
   };
-  teams?: string[]; charge_sys_id?: string; paid_at: string; is_balance: boolean; order_status:'退款'|'正常'; is_clawed:boolean|null; original_bonus:string|null; can_claw:boolean;
+  teams?: string[]; charge_sys_id?: string; paid_at: string; is_balance: boolean; order_status:'退款'|'正常'; refund_timing?:'same'|'cross'|null; is_clawed:boolean|null; original_bonus:string|null; can_claw:boolean;
   row_id: number; record_key: string; order_no: string; quarter: string; owner: string; company: string;
   paid_date: string; service: string; purchase_type: string; order_amount: string; enabled: boolean | null;
   rule_note: string; rule_issue?: string; shared_bd: string; allocation_ratio: string | null; bonus_basis: string | null;
@@ -136,7 +136,7 @@ export default function CommissionDataTable({ category }: { category: 'sales' | 
         {!!r.calculation?.overrides.includes('奖金') && <Tag color="blue">人工</Tag>}
       </button></Tooltip> },
     { title: '是否发放', dataIndex: 'is_paid', width: 110, render: value => flag(value) },
-    { title: '是否扣回', width: 110, render: (_, row) => row.order_status === '退款' && !row.can_claw ? <Tooltip title="无法唯一匹配订单明细，暂不可扣回">{flag(row.is_clawed)}</Tooltip> : flag(row.is_clawed) },
+    { title: '是否扣回', width: 110, render: (_, row) => row.order_status === '退款' && !row.can_claw ? <Tooltip title="退款明细无法唯一匹配，暂不可扣回">{flag(row.is_clawed)}</Tooltip> : flag(row.is_clawed) },
     { title: '备注', width: 260, render: (_, r) => <div><div style={{ whiteSpace: 'pre-wrap' }}>{r.note || <span className="subtext">暂无备注</span>}</div>{data?.can_edit_note && <Button type="link" size="small" onClick={() => edit(r)}>确认 / 修改</Button>}</div> },
   ];
   function decorated(items: ColumnsType<RecordRow>): ColumnsType<RecordRow> {

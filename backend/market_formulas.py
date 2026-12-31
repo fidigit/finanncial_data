@@ -6,8 +6,8 @@ from decimal import Decimal, ROUND_HALF_UP
 
 from backend.app import commission_snapshot
 from backend.bonus_config import all_settings, market_rates
-from backend.bonus_rules import order_year, shared_service_rule
-from backend.commission_data import project_row, record_key, refund_key, bonus_segments, commission_page, apply_clawbacks
+from backend.bonus_rules import RENEWAL_RATE, capped_basis, order_year, shared_service_rule
+from backend.commission_data import project_row, record_key, refund_key, settlement_order, commission_page, apply_clawbacks
 from backend.sales_formulas import decimal, effective_target, global_parameters
 
 CENT = Decimal('0.01')
@@ -54,59 +54,43 @@ def payment_time(values):
 
 def calculate_market(group, threshold, rates):
     cumulative = ZERO
-    reached = False
-    for paid, row in sorted(group, key=lambda item: (item[0] or datetime.max, item[1]['row_id'])):
+    for paid, row in sorted(group, key=lambda item: settlement_order(*item)):
         trace = row['calculation']
         basis, channel = decimal(row['bonus_basis']), trace['channel']
         direct = channel == '直接营收'
-        eligible = row['enabled']
-        purchase = row['purchase_type']
-        referral = trace['referral']
         before = cumulative
         if direct and basis is not None and paid:
             cumulative += basis
-        was_reached = reached
-        reached = reached or (threshold is not None and cumulative >= threshold)
-        trace.update(before=str(before), target=text_number(threshold), over_target=reached if threshold else None)
+        # Only direct revenue consumes the direct target. Referral work is independent.
+        payable = capped_basis(basis, before, threshold) if direct else basis
+        trace.update(before=str(before), target=text_number(threshold),
+                     payable_basis=text_number(payable),
+                     over_target=cumulative > threshold if threshold else None)
         row['revenue_total'] = str(cumulative) if paid else None
         rate, bonus, label = None, None, '待确认'
-        if eligible is False:
+        if row['enabled'] is False:
             rate, bonus, label = ZERO, money(ZERO), '0%（不计提）'
-        elif eligible is None:
+        elif row['enabled'] is None:
             trace['problems'].append('计提资格待确认')
         elif basis is None:
             trace['problems'].append('分摊金额待确认')
+        elif not paid:
+            trace['problems'].append('付款时间待确认')
         elif channel == '待确认':
             trace['problems'].append('直接／间接营收待确认')
-        elif purchase == '首购' and direct:
-            rate = rates['direct_referral' if referral else 'direct_no_referral']
-        elif purchase == '首购' and not referral:
+        elif not payable and basis:
+            rate, bonus, label = ZERO, money(ZERO), '0%（已封顶）'
+        elif row['purchase_type'] == '续费':
+            rate = RENEWAL_RATE
+        elif row['purchase_type'] == '首购' and direct:
+            rate = rates['direct_referral' if trace['referral'] else 'direct_no_referral']
+        elif row['purchase_type'] == '首购':
             rate = rates['indirect_first']
-        elif purchase == '首购':
-            trace['problems'].append('间接首购有转介绍，提点待确认')
-        elif purchase == '续费' and not direct:
-            trace['problems'].append('间接续费提点待确认')
-        elif purchase == '续费' and (threshold is None or not paid):
-            trace['problems'].append('直接营收目标待配置' if threshold is None else '付款时间待确认')
-        elif purchase == '续费':
-            low, high = rates['renewal_low'], rates['renewal_high']
-            if was_reached:
-                rate = high
-            elif basis > 0 and cumulative > threshold:
-                low_basis = threshold - before
-                high_basis = basis - low_basis
-                raw_bonus = low_basis * low + high_basis * high
-                bonus = money(raw_bonus)
-                rate = raw_bonus / basis
-                label = f'{percent(low)} / {percent(high)}'
-                trace.update(inside_basis=str(low_basis), excess_basis=str(high_basis), crossing=True,
-                             segments=bonus_segments(low_basis, low, high_basis, high))
-            else:
-                rate = low
         else:
             trace['problems'].append('首购／续费待确认')
         if rate is not None and bonus is None:
-            bonus = money(basis * rate)
+            # Keep the unrounded commission until the quarter is summed.
+            bonus = payable * rate
             label = percent(rate)
         row.update(confirmed_rate=text_number(rate), bonus=text_number(bonus), rate_display=label)
 
@@ -141,7 +125,7 @@ def market_response(db, user, page, page_size, search, quarter, owner, payment_s
         row.update(allocation_ratio=text_number(ratio), bonus_basis=text_number(basis),
                    shared_bd=('、'.join(sorted(shared)) or '共享订单') if ratio is not None and ratio < 1 else '',
                    market_bd=market_bd or row['market_bd'], market_pending=row['market_pending'] and not market_bd,
-                   calculation={'channel': channel, 'referral': any(label in row['referral'] for label in ('协会推荐', '合伙人推荐')),
+                   calculation={'channel': channel, 'referral': bool(row['referral']),
                                 'problems': [], 'overrides': ['计提资格'] if confirmation and isinstance(confirmation.get('enabled'), bool) else []})
         groups[(name, period)].append((payment_time(values), row))
         calculated[row['row_id']] = row

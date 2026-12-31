@@ -50,15 +50,19 @@ function Calculation({ row, category }: {row: RecordRow; category: Category}) {
   const sales = category === 'sales';
   const manual = c?.overrides ?? [];
   const manualBonus = manual.includes('奖金');
-  const belowGate = sales && c?.quarter_total != null && c.threshold != null && Number(c.quarter_total) < Number(c.threshold);
+  const belowGate = sales && c?.quarter_total != null && c.threshold != null && Number(c.quarter_total) <= Number(c.threshold);
   const channel = sales ? row.purchase_type === '续费' ? '续费不区分渠道' : channelNames[c?.channel ?? ''] ?? '待确认'
     : [c?.channel ?? '待确认', row.purchase_type === '首购' && (c?.referral ? '有协会或合伙人转介绍' : '无协会或合伙人转介绍')].filter(Boolean).join(' · ');
   const problem = c?.problems?.join('；') || (row.bonus == null ? row.rule_note || '当前信息不足，暂时无法计算' : '');
   const segments = c?.segments ?? [];
-  const explanation = row.is_clawed ? '原计奖金 ' + amount(row.original_bonus) + ' 元，已扣回，保留原季度累计营收' : manualBonus ? '以人工确认的奖金为准'
+  const autoZero = row.refund_timing === 'same';
+  const capped = c?.payable_basis != null && Number(c.payable_basis) < Number(row.bonus_basis);
+  const explanation = autoZero ? '同季度退款，奖金自动归零。退款前奖金' + (row.original_bonus == null ? '待确认' : '为 ' + amount(row.original_bonus) + ' 元')
+    : row.is_clawed ? '原计奖金 ' + amount(row.original_bonus) + ' 元，已扣回，保留原季度累计营收' : manualBonus ? '以人工确认的奖金为准'
     : row.enabled === false ? '本笔不计发提成，奖金为 0 元'
     : row.bonus == null ? '奖金待确认'
-    : belowGate ? '季度计入基数合计低于起提门槛，奖金为 0 元'
+    : belowGate ? '季度计入基数合计未超过起提门槛，奖金为 0 元'
+    : capped ? '累计达到直接营收目标的 300%，超出部分不计奖'
     : segments.length ? '目标内和超额部分分别计算后相加'
     : '本笔奖金按计提基数乘以适用提点计算';
   return <div className="cd-calc">
@@ -67,14 +71,15 @@ function Calculation({ row, category }: {row: RecordRow; category: Category}) {
         <div><strong>本笔奖金（元）</strong><p>{explanation}</p></div>
         <b>{amount(row.bonus)}</b>
       </div>
-      {!row.is_clawed && !manualBonus && row.bonus != null && row.enabled && !belowGate && (
+      {!autoZero && !row.is_clawed && !manualBonus && row.bonus != null && row.enabled && !belowGate && (
         segments.length ? segments.map((s,i) =>
           <div key={i}><span>{i === 0 ? '目标内' : '超额'}</span>
             <span>{amount(s.basis)} × {ratio(s.rate)} = {Number(s.amount).toLocaleString('zh-CN', {minimumFractionDigits:2,maximumFractionDigits:10})} 元</span>
           </div>)
-          : <div><span>计算式</span><strong>{amount(row.bonus_basis)} × {ratio(row.confirmed_rate)} = {amount(row.bonus)} 元</strong></div>
+          : <div><span>计算式</span><strong>{amount(c?.payable_basis ?? row.bonus_basis)} × {ratio(row.confirmed_rate)} = {amount(row.bonus)} 元</strong></div>
       )}
     </div>
+    {row.refund_timing === 'cross' && <p className="cd-note">跨季度退款，保留原季度计提结果。已确认扣回的奖金归零。</p>}
     {manual.length > 0 && <div className="cd-manual"><Tag color="blue">人工确认</Tag>{manual.join('、')}</div>}
     {problem && <Alert type="warning" showIcon title={problem} />}
     <h3>1　确认本笔基数</h3>
@@ -82,6 +87,7 @@ function Calculation({ row, category }: {row: RecordRow; category: Category}) {
       <dt>订单金额</dt><dd>{amount(row.order_amount)}</dd>
       <dt>本人分摊比例</dt><dd>{ratio(row.allocation_ratio)}</dd>
       <dt>奖金计算基数</dt><dd>{manual.includes('基数') ? '人工确认' : '订单金额 × 分摊比例'}　<b>{amount(row.bonus_basis)}</b></dd>
+      {capped && <><dt>封顶后计奖基数</dt><dd>{amount(c?.payable_basis)}</dd></>}
     </dl>
     <h3>2　确认计提条件和档位</h3>
     <dl>
@@ -89,7 +95,7 @@ function Calculation({ row, category }: {row: RecordRow; category: Category}) {
       <dt>{sales ? '购买类型及渠道' : '购买类型及营收分类'}</dt><dd>{row.purchase_type || '待确认'} · {channel}</dd>
       {sales && <><dt>季度基数合计 / 起提门槛</dt><dd>{amount(c?.quarter_total)} / {amount(c?.threshold)}</dd></>}
       <dt>本笔前累计 → 本笔后累计</dt><dd>{amount(c?.before)} → {amount(row.revenue_total)}</dd>
-      {sales || (row.purchase_type === '续费' && c?.channel === '直接营收')
+      {sales || c?.channel === '直接营收'
         ? <><dt>季度直接营收目标</dt><dd>{c?.target == null ? '待配置' : amount(c.target)}</dd></> : null}
       <dt>适用提点</dt><dd><b>{row.rate_display || '待确认'}</b></dd>
     </dl>

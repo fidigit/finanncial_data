@@ -14,7 +14,8 @@ from sqlalchemy.orm import Session
 from backend.app import (app, database, current_user, admin, SystemSetting, audit,
                          commission_snapshot, project_row, service_key, record_key, refund_key, with_display_note)
 from backend.bonus_v2 import save_setting
-from backend.commission_data import bonus_segments, commission_page, apply_clawbacks
+from backend.commission_data import bonus_segments, commission_page, apply_clawbacks, settlement_order
+from backend.bonus_rules import POLICY_V018, RENEWAL_RATE, policy_parameters, capped_basis
 from backend.bonus_rules import GLOBAL_KEY, shared_service_rule, source_target, target_entry, target_member_active, order_year, YEAR_PLAN_PREFIX
 from backend.sales_expression import SPECS, RULE_PARAMETERS, FormulaError, evaluate_formula, parse_formula
 
@@ -29,9 +30,8 @@ class PeriodInputs(BaseModel):
     market_rate: Decimal = Field(default=Decimal('8'), ge=0, le=100)
     market_excess: Decimal = Field(default=Decimal('13'), ge=0, le=100)
     partner_rate: Decimal = Field(default=Decimal('5'), ge=0, le=100)
-    partner_excess: Decimal = Field(default=Decimal('10'), ge=0, le=100)
-    renewal_rate: Decimal = Field(default=Decimal('3'), ge=0, le=100)
-    renewal_excess: Decimal = Field(default=Decimal('5'), ge=0, le=100)
+    partner_excess: Decimal = Field(default=Decimal('8'), ge=0, le=100)
+    renewal_rate: Decimal = Field(default=Decimal('3'), ge=3, le=3)
 
 
 class OrderInputs(BaseModel):
@@ -63,7 +63,6 @@ PERIOD_FIELDS = [
     ('self_rate', 'X 适用提点 / AA 提成计算2 · 自拓、目标内（%）', 'number'), ('self_excess', 'X 适用提点 / AA 提成计算2 · 自拓、超额（%）', 'number'),
     ('market_rate', 'X 适用提点 / AA 提成计算2 · 市场推荐、目标内（%）', 'number'), ('market_excess', 'X 适用提点 / AA 提成计算2 · 市场推荐、超额（%）', 'number'),
     ('partner_rate', 'X 适用提点 / AA 提成计算2 · 协会/合伙人、目标内（%）', 'number'), ('partner_excess', 'X 适用提点 / AA 提成计算2 · 协会/合伙人、超额（%）', 'number'),
-    ('renewal_rate', 'X 适用提点 · 续费目标内（%）', 'number'), ('renewal_excess', 'X 适用提点 · 续费超额（%）', 'number'),
 ]
 ORDER_FIELDS = [
     ('split_amount', '数据源-市场+销售 拆分订单 · 当前BD姓名列（金额，元）', 'number'), ('split_total', '数据源-市场+销售 拆分订单 · I 总计（元）', 'number'),
@@ -82,12 +81,12 @@ FORMULAS = [
     {'field': 'shared_bd', 'title': '共享订单', 'expression': '显示已确认参与人/拆单说明；不根据相似订单擅自推定分摊比例', 'variables': ['I共享参与人：订单变量', 'C订单号：来源只读；同订单多行保留'], 'excel': 'I / AO:AS（自动查重待数据源接入）'},
     {'field': 'allocation_ratio', 'title': '分摊比例', 'expression': 'J = 已确认比例优先；否则 本人分摊金额 / 分摊总金额；无拆分信息=100%；共享但缺分摊依据=待配置', 'variables': ['拆分表本人金额、分摊总额：订单变量', 'J直接确认比例：确认/修改（0–100%）', 'I共享参与人'], 'excel': 'J / 拆分订单表'},
     {'field': 'bonus_basis', 'title': '奖金计算基数', 'expression': 'K = ROUND(H × J, 2)；已有人工基数覆盖优先并标记', 'variables': ['H订单金额、J分摊比例', '人工基数覆盖：确认/修改，可清空恢复公式'], 'excel': 'K'},
-    {'field': 'market_bd', 'title': '市场渠道', 'expression': '显示订单变量中的市场推荐BD姓名；O确认是否市场推荐，用于推导U渠道', 'variables': ['O是否市场推荐、市场BD姓名：订单变量', '来源订单渠道信息；单填姓名不自动确认推荐资格'], 'excel': 'O / U'},
-    {'field': 'referral', 'title': '转介绍', 'expression': 'L为是时显示协会/合伙人及M名称；否则保留来源转介绍信息；客户推荐不自动套协会提点', 'variables': ['L是否协会/合伙人推荐、M名称：订单变量', 'U成单渠道：可明确确认；N推广金额仅核对'], 'excel': 'L / M / N / U'},
+    {'field': 'market_bd', 'title': '市场渠道', 'expression': '显示订单变量中的市场推荐BD姓名；O确认是否市场推荐，用于推导U渠道', 'variables': ['O是否市场推荐、市场BD姓名：订单变量', '来源订单渠道信息；有效市场姓名优先，与本人同名按自拓'], 'excel': 'O / U'},
+    {'field': 'referral', 'title': '转介绍', 'expression': '按订单来源精确识别协会推荐、合伙人推荐。市场推荐优先，同名及客户推荐按自拓', 'variables': ['L是否协会/合伙人推荐、M名称：订单变量', 'U成单渠道：可明确确认；N推广金额仅核对'], 'excel': 'L / M / N / U'},
     {'field': 'revenue_total', 'title': '累计营收', 'expression': 'T = 同BD同季度按付款时间排序，截至本单的K累计；先计算全季度，再搜索/筛选/分页', 'variables': ['BD、季度、完整付款时间、K基数', '按本人分摊基数累计，包含不计提订单'], 'excel': 'T'},
-    {'field': 'confirmed_rate', 'title': '适用提点（分段提点）', 'expression': '未计提或全季度基数<门槛：0；续费：目标内3%/超额5%；首购：渠道目标内/超额率，跨档显示两段', 'variables': ['W季度目标按BD季度；起提门槛、各渠道提点为全局参数', 'S资格、G首购/续费、U渠道、T累计、K本单基数', 'V超额、Z跨档：后台自动计算，不手工赋值', '人工提点覆盖：确认/修改，可清空恢复公式'], 'excel': 'X / U / V / W / Z'},
-    {'field': 'bonus', 'title': '奖金', 'expression': '目标内基数=min(K,max(W-本单前累计,0))；超额基数=K-目标内基数；AB=两段基数分别×提点之和；续费同样按目标内/超额两段计奖；不计提/未起提=0', 'variables': ['K、S、G、U、T、W、季度总基数、门槛、各提点', 'Y普通提成、AA分段提成、Z跨档：自动中间量', '人工奖金覆盖优先并标记，不自动发放；计算保留精度，页面显示2位'], 'excel': 'Y / Z / AA / AB'},
-    {'field': 'is_refunded', 'title': '是否退款', 'expression': '退款 CSV 订单号命中为是；保留其它订单已记录的退款状态；不自动冲减奖金', 'variables': ['AH退款日期、AI订单号、AJ原订单时间、AK商品、AM金额：订单变量', 'AL退款期间由AH生成；发放状态仍为人工确认'], 'excel': 'AH:AM'},
+    {'field': 'confirmed_rate', 'title': '适用提点（分段提点）', 'expression': '季度基数须超过起提门槛。续费固定3%，首购按渠道分段，300%封顶', 'variables': ['W季度目标按BD季度；起提门槛、各渠道提点为全局参数', 'S资格、G首购/续费、U渠道、T累计、K本单基数', 'V超额、Z跨档：后台自动计算，不手工赋值', '人工提点覆盖：确认/修改，可清空恢复公式'], 'excel': 'X / U / V / W / Z'},
+    {'field': 'bonus', 'title': '奖金', 'expression': '目标内基数=min(K,max(W-本单前累计,0))；超额基数=封顶后计奖基数-目标内基数；AB=两段基数分别×提点之和；续费固定3%；不计提/未起提=0', 'variables': ['K、S、G、U、T、W、季度总基数、门槛、各提点', 'Y普通提成、AA分段提成、Z跨档：自动中间量', '人工奖金覆盖优先并标记，不自动发放；计算保留精度，页面显示2位'], 'excel': 'Y / Z / AA / AB'},
+    {'field': 'is_refunded', 'title': '是否退款', 'expression': '同季度退款奖金归零，跨季度保留原单奖金，人工扣回优先。不冲减累计营收', 'variables': ['AH退款日期、AI订单号、AJ原订单时间、AK商品、AM金额：订单变量', 'AL退款期间由AH生成；发放状态仍为人工确认'], 'excel': 'AH:AM'},
 ]
 
 
@@ -110,7 +109,11 @@ def stored(settings, key, default):
 
 def global_parameters(settings):
     defaults = PeriodInputs().model_dump(mode='json')
-    return {key: value for key, value in {**defaults, **stored(settings, GLOBAL_KEY, {}), 'include_ineligible': True}.items() if key in defaults and key != 'target'}
+    saved = stored(settings, GLOBAL_KEY, {})
+    if POLICY_V018 not in settings:
+        saved = policy_parameters(saved)
+    values = {**defaults, **saved, 'include_ineligible': True, 'renewal_rate': '3'}
+    return {key: values[key] for key in defaults if key != 'target'}
 
 
 def effective_target(settings, owner, quarter):
@@ -154,12 +157,8 @@ def calculate_sales(records, expressions=None):
                    '所购服务': row['service'], '订单金额': amount, '服务规则查询结果': rule.get('enabled')}
         row['enabled'] = c.get('enabled') if c.get('enabled') is not None else execute(item, 'S', context)
         context['S'] = row['enabled']
-        row['market_recommended'] = v.get('market_recommended') if v.get('market_recommended') is not None else '市场同事推荐' in item['source']
         row['shared_bd'] = v.get('shared_names') or row['shared_bd']
         row['market_bd'] = v.get('market_name') or row['market_bd']
-        row['market_pending'] = bool(v.get('market_recommended') or row['market_pending']) and not row['market_bd']
-        if v.get('association') is True:
-            row['referral'] = '协会/合伙人' + ('：' + v['association_name'] if v.get('association_name') else '')
         a, total = decimal(v.get('split_amount')), decimal(v.get('split_total'))
         split_ratio = None
         if a is not None and total is not None and total > 0 and a <= total:
@@ -181,16 +180,25 @@ def calculate_sales(records, expressions=None):
         row['note'] = '；'.join(filter(None, [row['note'], v.get('special_note'), v.get('finance_note')]))
         if row['is_refunded'] is None and v.get('refund_amount') is not None:
             row['is_refunded'] = decimal(v['refund_amount']) > 0
-        if row['purchase_type']=='续费':
-            row['market_bd']=''
-            row['market_recommended']=False
-            row['referral']=''
+        if not row['refund_at'] and v.get('refund_date'):
+            row['refund_at'] = str(v['refund_date'])
         channel = v.get('channel', 'auto')
-        if channel == 'auto':
-            source, association, market = item['source'], v.get('association'), v.get('market_recommended')
-            if association is True or (association is None and any(x in source for x in ('协会推荐', '合伙人推荐', '客户推荐', '转介绍'))): channel = 'partner'
-            elif market is True or (market is None and '市场同事推荐' in source): channel = 'market'
-            else: channel = 'self'
+        market = row['market_bd'].strip()
+        if row['purchase_type'] == '续费' or (market and market == row['owner'].strip()):
+            channel = 'self'
+        elif channel == 'auto':
+            if market or v.get('market_recommended') is True:
+                channel = 'market'
+            elif item['source'] in ('协会推荐', '合伙人推荐'):
+                channel = 'partner'
+            else:
+                channel = 'self'
+        row['market_recommended'] = channel == 'market'
+        row['market_pending'] = channel == 'market' and not market
+        if channel != 'market':
+            row['market_bd'] = ''
+        if channel != 'partner':
+            row['referral'] = ''
         try:
             stamp = datetime.fromisoformat(item['paid_at'])
             if stamp.tzinfo is not None: raise ValueError('timezone not supported')
@@ -203,7 +211,7 @@ def calculate_sales(records, expressions=None):
         quarter_total = None if bad_group else sum((i['basis'] for i in group), Decimal(0))
         accumulated = Decimal(0)
         upgraded = False
-        for item in sorted(group, key=lambda i: (i['stamp'] or datetime.max, i['row']['row_id'])):
+        for item in sorted(group, key=lambda i: settlement_order(i['stamp'], i['row'])):
             row, basis, channel, context = item['row'], item['basis'], item['channel'], dict(item['context'])
             c, problems = row['confirmation'], item['problems']
             before = accumulated
@@ -217,10 +225,10 @@ def calculate_sales(records, expressions=None):
                             'U': {'self': '自拓', 'market': '市场推荐', 'partner': '协会/合伙人', 'pending': '待确认'}[channel],
                             '季度基数合计': quarter_total, '起提门槛': decimal(p['threshold']),
                             '是否计发提成': row['enabled'], '购买性质': row['purchase_type'], '累计超过季度目标': over_target,
-                            '续费提点': decimal(p['renewal_rate']) / 100,
-                            '续费超额提点': decimal(p['renewal_excess']) / 100,
+                            '续费提点': RENEWAL_RATE,
                             '目标内提点': base_parameter / 100 if base_parameter is not None else None,
                             '超额提点': excess_parameter / 100 if excess_parameter is not None else None})
+            payable = capped_basis(basis, before, target)
             rate = execute(item, 'X', context)
             bonus = inside = excess = segmented_bonus = None
             rate_label, crossing = '待配置', False
@@ -229,11 +237,11 @@ def calculate_sales(records, expressions=None):
                 rate = None
                 problems.append('本季度存在无效金额/时间/资格，累计待核对')
             if rate is not None:
-                bonus = basis * rate if basis is not None else Decimal(0) if rate == 0 else None
-                if row['purchase_type'] in ('首购', '新客', '续费') and basis is not None and target is not None and accumulated is not None:
+                bonus = payable * rate if payable is not None else Decimal(0) if rate == 0 else None
+                if row['purchase_type'] in ('首购', '新客') and basis is not None and target is not None and accumulated is not None:
                     # AA uses T-W and K; modifications to T therefore affect this order too.
-                    inside = Decimal(0) if upgraded else min(basis, max(target - (accumulated - basis), Decimal(0)))
-                    excess = basis - inside
+                    inside = Decimal(0) if upgraded else min(payable, max(target - (accumulated - basis), Decimal(0)))
+                    excess = payable - inside
                     crossing = inside > 0 and excess > 0
                     low = execute(item, 'X', {**context, 'V': False, '累计超过季度目标': False}) if inside else Decimal(0)
                     high = execute(item, 'X', {**context, 'V': True, '累计超过季度目标': True}) if excess else Decimal(0)
@@ -258,12 +266,14 @@ def calculate_sales(records, expressions=None):
             manual_rate = decimal(c.get('confirmed_rate'))
             if manual_rate is not None:
                 rate, rate_label = manual_rate, f'{manual_rate * 100}%（人工）'
-                if row['enabled'] is True and quarter_total is not None and quarter_total >= decimal(p['threshold']) and basis is not None:
-                    bonus = basis * rate
-                elif row['enabled'] is False or (quarter_total is not None and quarter_total < decimal(p['threshold'])):
+                if row['enabled'] is True and quarter_total is not None and quarter_total > decimal(p['threshold']) and basis is not None:
+                    bonus = payable * rate
+                elif row['enabled'] is False or (quarter_total is not None and quarter_total <= decimal(p['threshold'])):
                     rate = bonus = Decimal(0)
                     rate_label = '0%（未满足计提条件）'
             if c.get('bonus') is not None: bonus = decimal(c['bonus'])
+            if payable is not None and basis and payable < basis and not payable and c.get('bonus') is None:
+                rate, bonus, rate_label = Decimal(0), Decimal(0), '0%（已封顶）'
             if rate_label == '待配置' and rate is not None: rate_label = f'{rate * 100}%'
             row.update(revenue_total=str(accumulated) if accumulated is not None else None,
                        confirmed_rate=str(rate) if rate is not None else None, bonus=str(bonus) if bonus is not None else None, rate_display=rate_label,
@@ -273,12 +283,13 @@ def calculate_sales(records, expressions=None):
                                     'crossing': crossing, 'over_target': over_target,
                                     'threshold': str(p['threshold']), 'include_ineligible': True,
                                     'segments': segments if manual_rate is None and c.get('bonus') is None else [],
-                                    'ordinary_bonus': str(basis * rate) if basis is not None and rate is not None else None,
+                                    'payable_basis': str(payable) if payable is not None else None,
+                                    'ordinary_bonus': str(payable * rate) if payable is not None and rate is not None else None,
                                     'segmented_bonus': str(segmented_bonus) if segmented_bonus is not None else None,
                                     'problems': list(dict.fromkeys(problems)), 'overrides': overrides, 'formula_errors': item['formula_errors'],
                                     'custom_formulas': [key for key, expression in expressions.items() if expression != SPECS[key]['default']],
                                     'finance_difference': str(decimal(item['variables']['finance_amount']) - decimal(row['order_amount'])) if item['variables'].get('finance_amount') is not None and decimal(row['order_amount']) is not None else None,
-                                    'refund_period': str(item['variables'].get('refund_date') or '')[:7],
+                                    'refund_period': str(row.get('refund_at') or '')[:7],
                                     'payment_period': str(item['variables'].get('finance_time') or item['paid_at'])[:7]})
     return [i['row'] for i in records]
 
@@ -318,7 +329,7 @@ def sales_response(db, user, page, page_size, search, quarter, owner, expression
                 variables['shared_names']='、'.join(sorted(set(n for n in peers if n and n!=name))) or '共享订单'
         records.append({'row': row, 'period': period_inputs,
                         'variables': variables,
-                        'rule': rule, 'source': ' '.join([values.get('订单来源', ''), values.get('订单来源补充', '')]), 'paid_at': values.get('付费时间', '')})
+                        'rule': rule, 'source': values.get('订单来源', '').strip(), 'paid_at': values.get('付费时间', '')})
     # All rule structures are fixed; old free-expression drafts are retained but inactive.
     expressions = {key: spec['default'] for key, spec in SPECS.items()}
     calculated = {r['row_id']: r for r in calculate_sales(records, expressions)}

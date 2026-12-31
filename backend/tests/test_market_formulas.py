@@ -15,25 +15,22 @@ def order(row_id, basis, *, purchase='续费', channel='直接营收', referral=
     })
 
 
-def test_direct_renewal_crosses_threshold_and_keeps_high_rate():
+def test_direct_renewal_keeps_three_percent_across_threshold():
     initial = order(1, 40, purchase='首购')
     excluded = order(2, 20, enabled=False)
     crossing = order(3, 80)
     adjustment = order(4, -60)
     last = order(5, 5)
     calculate_market([last, crossing, adjustment, initial, excluded], Decimal(100), RATES)
-    assert initial[1]['bonus'] == '4.00'
+    assert Decimal(initial[1]['bonus']) == Decimal('4.00')
     assert excluded[1]['revenue_total'] == '60'
     assert excluded[1]['bonus'] == '0.00'
-    assert crossing[1]['rate_display'] == '3% / 5%'
-    assert crossing[1]['bonus'] == '3.20'
-    assert crossing[1]['calculation']['inside_basis'] == '40'
-    assert crossing[1]['calculation']['excess_basis'] == '40'
-    parts = crossing[1]['calculation']['segments']
-    assert [Decimal(part['amount']) for part in parts] == [Decimal('1.20'), Decimal('2.00')]
+    assert crossing[1]['rate_display'] == '3%'
+    assert Decimal(crossing[1]['bonus']) == Decimal('2.40')
+    assert not crossing[1]['calculation'].get('segments')
     assert last[1]['revenue_total'] == '85'
-    assert last[1]['rate_display'] == '5%'
-    assert last[1]['bonus'] == '0.25'
+    assert last[1]['rate_display'] == '3%'
+    assert last[1]['bonus'] == '0.15'
 
 
 def test_noncommissionable_direct_order_reaches_target():
@@ -43,7 +40,7 @@ def test_noncommissionable_direct_order_reaches_target():
     calculate_market([renewal, vip, first], Decimal('10000'), RATES)
     assert vip[1]['revenue_total'] == '10016.56'
     assert vip[1]['bonus'] == '0.00'
-    assert renewal[1]['bonus'] == '5.00'
+    assert Decimal(renewal[1]['bonus']) == 3
 
 
 def test_market_first_purchase_and_pending_rules():
@@ -54,20 +51,20 @@ def test_market_first_purchase_and_pending_rules():
     renewal = order(5, 50)
     calculate_market([referral, indirect, referral_indirect, renewal_indirect, renewal], None, RATES)
     assert referral[1]['bonus'] == '2.50'
-    assert indirect[1]['bonus'] == '2.00'
+    assert Decimal(indirect[1]['bonus']) == 2
     assert indirect[1]['revenue_total'] == '50'
-    assert referral_indirect[1]['bonus'] is None
-    assert renewal_indirect[1]['bonus'] is None
+    assert Decimal(referral_indirect[1]['bonus']) == 2
+    assert Decimal(renewal_indirect[1]['bonus']) == 3
     assert renewal[1]['revenue_total'] == '100'
-    assert renewal[1]['bonus'] is None
+    assert Decimal(renewal[1]['bonus']) == Decimal('1.5')
 
 
-def test_exact_threshold_upgrades_the_following_order():
+def test_exact_threshold_does_not_upgrade_renewals():
     exact = order(1, 100)
     following = order(2, 100)
     calculate_market([following, exact], Decimal(100), RATES)
     assert exact[1]['bonus'] == '3.00'
-    assert following[1]['bonus'] == '5.00'
+    assert following[1]['bonus'] == '3.00'
 
 
 def test_mysql_share_is_the_basis_without_rounding_ratio_or_double_splitting():
@@ -131,7 +128,7 @@ def test_market_api_saves_quarter_threshold_and_exports_same_calculation(tmp_pat
     assert saved.json()['rows'][0] == {'BD姓名': '市场甲', '季度': '2026Q4', '直接营收目标': '100'}
     result = client.get('/api/commission-data', params=query).json()
     row = result['rows'][0]
-    assert (row['revenue_total'], row['rate_display'], row['bonus']) == ('140.00', '3% / 5%', '3.20')
+    assert (row['revenue_total'], row['rate_display'], Decimal(row['bonus'])) == ('140.00', '3%', Decimal('2.40'))
     response = client.get('/api/bonus-export/market', params={'search': 'order-2'})
     assert response.status_code == 200
     sheets, _ = read_workbook(response.content)
@@ -142,7 +139,20 @@ def test_market_api_saves_quarter_threshold_and_exports_same_calculation(tmp_pat
     rates_path = '/api/bonus-config/market-rates'
     rates = client.get(rates_path).json()
     saved_rates = client.put(rates_path, json={'version': rates['version'], **rates['parameters'], 'renewal_high': '7'})
-    assert saved_rates.status_code == 200
+    assert saved_rates.status_code == 422
     after = client.get('/api/commission-data', params={'category': 'market', 'search': 'order-2'}).json()['rows'][0]
-    assert (after['rate_display'], after['bonus']) == ('3% / 7%', '4.00')
+    assert (after['rate_display'], Decimal(after['bonus'])) == ('3%', Decimal('2.40'))
     db_engine.dispose()
+
+
+def test_market_preserves_precision_and_caps_only_direct_revenue():
+    first = order(1, '290.01', purchase='首购')
+    indirect = order(2, '100.15', channel='间接营收', purchase='首购')
+    crossing = order(3, '50')
+    later = order(4, '10')
+    calculate_market([first, indirect, crossing, later], Decimal('100'), RATES)
+    assert Decimal(first[1]['bonus']) == Decimal('29.001')
+    assert Decimal(indirect[1]['bonus']) == Decimal('2.003')
+    assert Decimal(crossing[1]['bonus']) == Decimal('0.2997')
+    assert Decimal(later[1]['bonus']) == 0
+    assert Decimal(later[1]['revenue_total']) == Decimal('350.01')

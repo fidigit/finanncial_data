@@ -7,6 +7,25 @@ from pathlib import Path
 PLAN_KEY = 'bonus_service_plan_2025'
 TARGETS_KEY = 'bonus_revenue_targets'
 GLOBAL_KEY = 'bonus_global_parameters'
+POLICY_V018 = 'commission_policy_v018'
+RENEWAL_RATE = Decimal('0.03')
+
+
+def policy_parameters(parameters):
+    # Only migrate the former default. Keep custom first-purchase rates.
+    values = dict(parameters)
+    if Decimal(str(values.get('partner_excess', 10))) == 10:
+        values['partner_excess'] = '8'
+    values.pop('renewal_excess', None)
+    values['renewal_rate'] = '3'
+    return values
+
+
+def capped_basis(basis, before, target):
+    if basis is None or before is None or target is None or target <= 0:
+        return basis
+    return min(basis, max(Decimal(0), 3 * target - before))
+
 YEAR_PLAN_PREFIX = 'bonus_service_plan_year_'
 
 
@@ -29,19 +48,16 @@ def source_samples_path():
 
 def initialize_rule_sources(db):
     from backend.app import SystemSetting, audit
-    revision='sales_rate_policy_20261119'
-    if not db.get(SystemSetting,revision):
-        common=db.get(SystemSetting,GLOBAL_KEY)
-        parameters=json.loads(common.value) if common else {}
-        parameters.update(self_rate='10',self_excess='15',market_rate='8',market_excess='13',
-                          partner_rate='5',partner_excess='10',renewal_rate='3',renewal_excess='5')
+    if not db.get(SystemSetting, POLICY_V018):
+        common = db.get(SystemSetting, GLOBAL_KEY)
+        parameters = policy_parameters(json.loads(common.value) if common else {})
         if common:
-            common.value=json.dumps(parameters,ensure_ascii=False)
-            common.version+=1
+            common.value = json.dumps(parameters, ensure_ascii=False)
+            common.version += 1
         else:
-            db.add(SystemSetting(key=GLOBAL_KEY,value=json.dumps(parameters),version=1))
-        db.add(SystemSetting(key=revision,value='true',version=1))
-        audit(db,'system','应用销售四类双档提点：10/15、8/13、5/10、3/5')
+            db.add(SystemSetting(key=GLOBAL_KEY, value=json.dumps(parameters), version=1))
+        db.add(SystemSetting(key=POLICY_V018, value='true', version=1))
+        audit(db, 'system', '应用 v0.1.8 计提规则，续费固定 3%，协会及合伙人超额默认 8%')
     path = source_samples_path()
     samples = json.loads(path.read_text(encoding='utf-8')) if path.is_file() else {}
     for kind, key in [('services', PLAN_KEY), ('targets', TARGETS_KEY)]:

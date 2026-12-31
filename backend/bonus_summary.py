@@ -71,7 +71,10 @@ def build_summary(data, settings, configured_targets):
                       if kind == 'sales' or r.get('calculation', {}).get('channel') == '直接营收'), ZERO)
         rate = completion(actual, target)
         bonus = sum((number(r['bonus']) for r in commission), ZERO)
-        if kind == 'sales' and actual < threshold:
+        # A filtered export still uses the BD's entire quarter for the gate.
+        full_quarter = next((r.get('calculation', {}).get('quarter_total') for r in commission
+                             if r.get('calculation', {}).get('quarter_total') is not None), actual)
+        if kind == 'sales' and number(full_quarter) <= threshold:
             bonus = ZERO
         meetings = records['meetings']
         special = sum(r['qualified'] is True and r['meeting_type'] == '专场会议' for r in meetings)

@@ -39,10 +39,11 @@ def test_quarter_summary_counts_direct_market_revenue_and_applies_role_specific_
     assert [row[0] for row in summary if row[0].startswith('统计周期：')] == ['统计周期：2026Q4', '统计周期：2026Q3']
     sales_q3 = next(row for row in summary if row[1] == sales)
     assert sales_q3[11] == 500
-    assert sales_q3[14] == Decimal('3485.65')
+    assert sales_q3[6] == 0  # exactly 30,000 does not qualify
+    assert sales_q3[14] == Decimal('485.65')
     markets = [row for row in summary if row[1] == market]
     assert markets[0][11] == 0 and markets[1][11] == 3000
     assert markets[1][4] == Decimal('900') and markets[1][6] == Decimal('98')
     q3_team = summary[-1]
     assert q3_team[5] == Decimal('30900') / Decimal('31500')
-    assert q3_team[14] == Decimal('6583.65')
+    assert q3_team[14] == Decimal('3583.65')

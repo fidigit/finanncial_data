@@ -52,7 +52,7 @@ export default function BonusImport() {
         } catch (e) { setError((e as Error).message); }
         finally { setBusy(false); }
       }}>
-      <Alert type="info" showIcon title="发放与扣回可同时导入。仅管理员可修改退款明细的扣回状态，扣回后奖金归零，累计营收不变。" description="请使用当前账号最后一次导出的文件。确认导入时会再次校验，整批成功后才保存。" />
+      <Alert type="info" showIcon title="同季度退款自动归零。跨季度退款保留原奖金，仅管理员可通过回传确认扣回。退款与扣回不改变累计营收。" description="请使用当前账号最后一次导出的文件。确认导入时会再次校验，整批成功后才保存。" />
       {error && <Alert style={{ marginTop: 12 }} type="error" showIcon title={error} />}
       <Descriptions style={{ marginTop: 16, marginBottom: 16 }} column={2} items={[
         { key: 'file', label: '文件', children: preview?.filename, span: 2 },

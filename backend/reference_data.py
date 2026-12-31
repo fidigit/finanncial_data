@@ -13,7 +13,7 @@ DEFAULT_FILE = Path(__file__).resolve().parent.parent / '参考数据.csv'
 
 
 @lru_cache(maxsize=2)
-def _read_snapshot(path: str, modified: int, size: int):
+def _read_snapshot(path: str, modified: int, size: int, refund_modified=None):
     with Path(path).open(encoding='utf-8-sig', newline='') as stream:
         reader = csv.DictReader(stream)
         columns = reader.fieldnames or []
@@ -25,6 +25,11 @@ def _read_snapshot(path: str, modified: int, size: int):
                 raise ValueError(f'第 {line} 行列数与表头不一致')
             # Source line is the row identity: order numbers need not be unique.
             rows.append({'row_id': line, 'values': row})
+    if refund_modified is not None:
+        from scripts.sync_commission import recover_missing_rows
+        archive = Path(path).with_name('mysql-refunds.json')
+        for values in recover_missing_rows([r['values'] for r in rows], archive):
+            rows.append({'row_id': len(rows) + 2, 'values': {key: values.get(key, '') for key in columns}})
     order_counts = Counter(r['values'].get('订单号', '') for r in rows if r['values'].get('订单号', ''))
     return columns, rows, sum(n - 1 for n in order_counts.values())
 
@@ -86,7 +91,9 @@ def query_reference(page=1, page_size=20, search='', quarter='', owner='', proje
         raise HTTPException(404, '参考数据文件尚未配置，请将参考数据.csv放入项目目录或配置 REFERENCE_CSV_PATH')
     try:
         stat = path.stat()
-        columns, rows, duplicates = _read_snapshot(str(path), stat.st_mtime_ns, stat.st_size)
+        archive = path.with_name('mysql-refunds.json')
+        stamp = archive.stat().st_mtime_ns if path.name == 'mysql-buss-reference.csv' and archive.is_file() else None
+        columns, rows, duplicates = _read_snapshot(str(path), stat.st_mtime_ns, stat.st_size, stamp)
     except (OSError, UnicodeError, ValueError, csv.Error):
         raise HTTPException(422, '参考数据读取失败，请检查 UTF-8 CSV 的表头和各行列数')
     if extra_rows:

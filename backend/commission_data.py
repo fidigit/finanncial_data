@@ -20,6 +20,18 @@ def claw_key(values):
     return 'claw:' + hashlib.sha256(json.dumps(fields).encode()).hexdigest()
 
 
+def payment_quarter(value):
+    try:
+        date = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+    return f'{date.year}Q{(date.month - 1) // 3 + 1}'
+
+
+def settlement_order(stamp, row):
+    return (stamp or datetime.max, row.get('order_no', ''), row['purchase_type'] == '续费', row['row_id'])
+
+
 def apply_clawbacks(calculated, settings):
     from collections import Counter
     counts = Counter(row['claw_key'] for row in calculated.values() if row['is_refunded'])
@@ -27,12 +39,25 @@ def apply_clawbacks(calculated, settings):
         refund = bool(row['is_refunded'])
         row['order_status'] = '退款' if refund else '正常'
         key = row['claw_key']
+        # The MySQL refund timestamp belongs to this specific line. Legacy ledgers
+        # record the refund of the original and of each subsequent balance separately.
+        if refund and not row.get('refund_at') and row.get('order_no'):
+            ledger = settings.get('refundledger:' + refund_key(row['order_no']))
+            events = json.loads(ledger.value) if ledger else []
+            if row.get('is_balance'):
+                events = [e for e in events if e['date'] > row['paid_at']]
+            if events:
+                row['refund_at'] = events[0]['date']
+        paid_q = payment_quarter(row.get('paid_at'))
+        refund_q = payment_quarter(row.get('refund_at'))
+        timing = ('same' if refund_q == paid_q else 'cross') if refund and paid_q and refund_q else None
+        row['refund_timing'] = timing
         row['can_claw'] = bool(refund and key and counts[key] == 1)
         saved = settings.get(key) if row['can_claw'] else None
         row['claw_version'] = saved.version if saved else 0
         row['is_clawed'] = json.loads(saved.value)['is_clawed'] if saved else None
         row['original_bonus'] = row['bonus']
-        if row['is_clawed']:
+        if timing == 'same' or row['is_clawed']:
             row['bonus'] = '0.00'
 
 
@@ -95,8 +120,8 @@ def project_row(row, rule=None, confirmation=None, refunded=False):
         paid_date = datetime.fromisoformat(values.get('付费时间', '')).strftime('%Y年%m月%d日')
     except ValueError:
         paid_date = values.get('付费时间', '')
-    source = ' '.join([values.get('订单来源', ''), values.get('订单来源补充', '')])
-    referral = '、'.join(x for x in ['协会推荐', '合伙人推荐', '客户推荐'] if x in source)
+    source = values.get('订单来源', '').strip()
+    referral = source if source in ('协会推荐', '合伙人推荐') and values.get('首购/续费') != '续费' else ''
     return {
         'row_id': row['row_id'], 'record_key': record_key(row), 'order_no': values.get('订单号', ''),
         'quarter': values.get('季度', ''), 'owner': values.get('BD姓名', ''),

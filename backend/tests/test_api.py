@@ -51,24 +51,25 @@ def test_sales_cross_target_and_full_quarter_gate():
     parts = rows[1]['calculation']['segments']
     assert [Decimal(part['rate']) for part in parts] == [Decimal('0.10'), Decimal('0.15')]
     assert sum(Decimal(part['amount']) for part in parts) == Decimal(rows[1]['bonus'])
-    # Exactly reaching target stays at base rate; gate is inclusive and retroactive to all rows.
+    # Exactly reaching target stays at base rate; the full-quarter commission gate is strictly greater than its threshold.
     rows = calculate_sales([sales_case('15000', target='30000', threshold='30000'), sales_case('15000', target='30000', threshold='30000', row_id=2)])
-    assert all(Decimal(r['bonus']) == 1500 for r in rows)
+    assert all(Decimal(r['bonus']) == 0 for r in rows)
+    assert Decimal(calculate_sales([sales_case('30000.01', threshold='30000')])[0]['bonus']) == Decimal('3000.001')
     assert rows[1]['calculation']['crossing'] is False
     assert Decimal(calculate_sales([sales_case('29999.99', threshold='30000')])[0]['bonus']) == 0
 
 
 @pytest.mark.parametrize('channel,purchase,low,high',[
     ('self','首购','0.10','0.15'),('market','首购','0.08','0.13'),
-    ('partner','首购','0.05','0.10'),('market','续费','0.03','0.05')])
-def test_four_two_tier_rates_and_all_subsequent_orders(channel,purchase,low,high):
+    ('partner','首购','0.05','0.08'),('market','续费','0.03','0.03')])
+def test_first_order_tiers_and_fixed_renewal(channel,purchase,low,high):
     from backend.sales_formulas import calculate_sales
     cases=[sales_case(amount,target='100',purchase=purchase,row_id=i+1,variables={'channel':channel,'market_name':'市场甲','market_recommended':True})
            for i,amount in enumerate(['90','20','10','10'])]
     rows=calculate_sales(cases)
     assert Decimal(rows[0]['bonus'])==Decimal('90')*Decimal(low)
     assert Decimal(rows[1]['bonus'])==Decimal('10')*(Decimal(low)+Decimal(high))
-    assert rows[1]['calculation']['crossing'] is True
+    assert rows[1]['calculation']['crossing'] is (purchase != '续费')
     assert all(Decimal(r['confirmed_rate'])==Decimal(high) for r in rows[2:])
     assert all(Decimal(r['bonus'])==Decimal('10')*Decimal(high) for r in rows[2:])
     if purchase=='续费':
@@ -95,7 +96,7 @@ def test_sales_channels_split_renewal_and_manual_priority():
         row = calculate_sales([sales_case('100', variables={'channel': channel})])[0]
         assert Decimal(row['bonus']) == Decimal(expected)
     row = calculate_sales([sales_case('100', target=None, purchase='续费')])[0]
-    assert row['bonus'] is None
+    assert Decimal(row['bonus']) == 3
     row = calculate_sales([sales_case('100.01', variables={'split_amount': '1', 'split_total': '2'})])[0]
     assert row['bonus_basis'] == '50.01'
     row = calculate_sales([sales_case('100', variables={'refund_amount': '25'}, confirmation={'bonus': '77.00'})])[0]
@@ -584,7 +585,9 @@ def test_sales_source_samples_are_scoped_and_do_not_change_orders(business_accou
             response = manager.get('/api/sales-workspace/sources/' + kind)
             assert response.status_code == 200 and response.json()['read_only'] is True
             assert response.json()['sample'] is (kind not in ('constants','orders'))
-        assert len(manager.get('/api/sales-workspace/sources/constants').json()['rows']) == 10
+        constants = manager.get('/api/sales-workspace/sources/constants').json()['rows']
+        assert len(constants) == 9
+        assert [r['当前生效值'] for r in constants if '续费' in r['参数']] == ['3%']
         assert manager.get('/api/sales-workspace/sources/unknown').status_code == 404
         after = manager.get('/api/commission-data?category=sales&owner=何卫').json()
         assert before == after
@@ -893,16 +896,16 @@ def test_global_service_source_parameters_targets_and_exports(business_accounts,
         response=manager.put('/api/sales-formulas/parameters/X',json={**context,'version':config['period_version'],'parameters':{'threshold':'0'}})
         assert response.status_code==200,response.text
         initial=rows()
-        assert [None if r['bonus'] is None else Decimal(r['bonus']) for r in initial[:4]]==[Decimal('50.4'),None,Decimal('50.4'),Decimal('50.4')]
+        assert [None if r['bonus'] is None else Decimal(r['bonus']) for r in initial[:4]]==[Decimal('50.4')]*4
         config=manager.get('/api/sales-formulas/inputs',params=context).json()
-        rate_body={**context,'version':config['period_version'],'parameters':{'renewal_rate':'6'}}
+        rate_body={**context,'version':config['period_version'],'parameters':{'partner_rate':'6'}}
         rate_saved=manager.put('/api/sales-formulas/parameters/X',json=rate_body)
         assert rate_saved.status_code==200,rate_saved.text
-        assert [None if r['bonus'] is None else Decimal(r['bonus']) for r in rows()[:4]]==[Decimal('100.8'),None,Decimal('100.8'),Decimal('100.8')]
+        assert [None if r['bonus'] is None else Decimal(r['bonus']) for r in rows()[:4]]==[Decimal('50.4')]*4  # fixed renewals do not use referral rates
         for other,old in inputs:
             config=manager.get('/api/sales-formulas/inputs',params=other).json()
-            assert config['period']['renewal_rate']=='6' and config['period']['target']==old['period']['target']
-        assert manager.put('/api/sales-formulas/parameters/X',json={**rate_body,'version':rate_saved.json()['version'],'parameters':{'renewal_rate':'3'}}).status_code==200
+            assert config['period']['partner_rate']=='6' and config['period']['target']==old['period']['target']
+        assert manager.put('/api/sales-formulas/parameters/X',json={**rate_body,'version':rate_saved.json()['version'],'parameters':{'partner_rate':'5'}}).status_code==200
         assert rows()==initial
         config=manager.get('/api/sales-formulas/inputs',params=context).json()
         body={**context,'version':config['period_version'],'parameters':{'vip_minimum':'2000'}}
@@ -1090,18 +1093,18 @@ def test_v005_constants_share_storage_and_version_with_gears(business_accounts,v
         row=manager.get('/api/commission-data?category=sales&owner=何卫&search=团队VIP').json()['rows'][0]
         query={'owner':'何卫','quarter':row['quarter'],'record':row['record_key']}
         initial=manager.get('/api/bonus-config/constants').json()
-        body={'version':initial['version'],'parameters':{'vip_minimum':'100','renewal_rate':'6'}}
+        body={'version':initial['version'],'parameters':{'vip_minimum':'100','partner_rate':'6'}}
         saved=manager.put('/api/bonus-config/constants',json=body)
         assert saved.status_code==200,saved.text
         gear=manager.get('/api/sales-formulas/inputs',params=query).json()
-        assert gear['period']['vip_minimum']=='100' and gear['period']['renewal_rate']=='6'
+        assert gear['period']['vip_minimum']=='100' and gear['period']['partner_rate']=='6'
         assert gear['period_version']==saved.json()['version']
         assert manager.put('/api/bonus-config/constants',json=body).status_code==409
         restored=manager.put('/api/sales-formulas/parameters/S',json={**query,'version':gear['period_version'],'parameters':{'vip_minimum':'1680'}})
         assert restored.status_code==200,restored.text
         now=manager.get('/api/bonus-config/constants').json()
-        assert now['parameters']['vip_minimum']=='1680' and now['parameters']['renewal_rate']=='6'
-        for bad in [{'renewal_rate':101},{'vip_minimum':-1},{'target':100},{'renewal_rate':None},{'renewal_rate':True},{'expression':'1+1'}]:
+        assert now['parameters']['vip_minimum']=='1680' and now['parameters']['partner_rate']=='6'
+        for bad in [{'renewal_rate':5},{'partner_rate':101},{'vip_minimum':-1},{'target':100},{'renewal_rate':None},{'renewal_rate':True},{'expression':'1+1'}]:
             assert manager.put('/api/bonus-config/constants',json={'version':now['version'],'parameters':bad}).status_code==422
     with client_as('何卫','Test-only-password!') as bd:
         assert not bd.get('/api/bonus-config/constants').json()['can_edit']
@@ -1762,3 +1765,59 @@ def test_quarter_bound_bonus_import(v006_accounts, monkeypatch, tmp_path):
             rows = manager.get('/api/commission-data?category='+category).json()['rows']
             assert {r['quarter']:(r['is_paid'],r['is_clawed']) for r in rows} == {
                 '2026Q3':(True,True), '2026Q4':(None,None)}
+
+
+@pytest.mark.parametrize('source,market,channel,rate', [
+    ('客户推荐', '', 'self', 10), ('转介绍', '', 'self', 10),
+    ('非协会推荐', '', 'self', 10), ('协会推荐', '', 'partner', 5),
+    ('合伙人推荐', '销售甲', 'self', 10), ('协会推荐', '市场甲', 'market', 8),
+])
+def test_v018_sales_channel(source, market, channel, rate):
+    from backend.sales_formulas import calculate_sales
+    item = sales_case('100', variables={'market_name': market})
+    item['source'] = source
+    result = calculate_sales([item])[0]
+    assert result['calculation']['channel'] == channel
+    assert Decimal(result['bonus']) == rate
+    assert bool(result['market_bd']) == (channel == 'market')
+
+
+def test_v018_same_payment_time_cap_and_refund():
+    from backend.sales_formulas import calculate_sales
+    from backend.commission_data import apply_clawbacks
+    renew = sales_case('50', row_id=1, purchase='续费', target='100')
+    first = sales_case('280', row_id=2, target='100')
+    later = sales_case('20', row_id=3, target='100', date='2026-07-02')
+    first['row'].update(is_refunded=True, refund_at='2026-09-30 23:59:59')
+    renew['row'].update(is_refunded=True, refund_at='2026-10-01 00:00:00')
+    a, b, c = calculate_sales([renew, first, later])
+    apply_clawbacks({1:a, 2:b, 3:c}, {})
+    assert Decimal(b['revenue_total']) == 280
+    assert b['refund_timing'] == 'same' and Decimal(b['original_bonus']) == 37 and Decimal(b['bonus']) == 0
+    assert a['refund_timing'] == 'cross' and Decimal(a['bonus']) == Decimal('0.60')
+    assert Decimal(c['bonus']) == 0 and Decimal(c['revenue_total']) == 350
+
+
+def test_v018_year_boundary_undated_and_unresolved_refunds():
+    from backend.commission_data import apply_clawbacks
+    rows = {i: dict(claw_key=str(i), is_refunded=True, paid_at='2025-12-31', refund_at=t, bonus=amount)
+            for i, (t, amount) in enumerate([('2026-12-10', '10'), ('', '10'), ('2025-12-31', None)])}
+    apply_clawbacks(rows, {})
+    assert [r['refund_timing'] for r in rows.values()] == ['cross', None, 'same']
+    assert [r['bonus'] for r in rows.values()] == ['10', '10', '0.00']
+    assert rows[2]['original_bonus'] is None
+
+
+def test_v018_policy_migration_preserves_other_parameters(isolated_rule_settings):
+    from backend.app import SystemSetting
+    from backend.bonus_rules import GLOBAL_KEY, initialize_rule_sources
+    with Session(engine) as db:
+        settings = SystemSetting(key=GLOBAL_KEY, value=json.dumps(
+            dict(renewal_rate='3', renewal_excess='5', partner_excess='10', self_rate='12', threshold='123')), version=6)
+        db.add(settings)
+        db.commit()
+        initialize_rule_sources(db)
+        initialize_rule_sources(db)
+        assert settings.version == 7
+        params = json.loads(settings.value)
+        assert params['partner_excess'] == '8' and params['self_rate'] == '12' and params['threshold'] == '123'
